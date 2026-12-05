@@ -39,7 +39,12 @@ class Reservation(Base, TimestampMixin):
     )
     seats: Mapped[int] = mapped_column(nullable=False)
     status: Mapped[ReservationStatus] = mapped_column(
-        Enum(ReservationStatus, name="reservation_status", native_enum=True),
+        Enum(
+            ReservationStatus,
+            name="reservation_status",
+            native_enum=True,
+            values_callable=lambda x: [e.value for e in x],
+        ),
         nullable=False,
         default=ReservationStatus.PENDING,
     )

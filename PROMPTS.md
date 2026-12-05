@@ -24,3 +24,14 @@ Genuine, dated records of AI interactions used to build this project. No entries
 - Added an OAuth2 form-encoded login endpoint (`/auth/token`) so Swagger UI's Authorize button works.
 
 **Commit:** See `git log` for the Day 1 commits (commit links to be appended when pushed to a remote).
+
+**Verification results (end of Day 1):**
+
+- PostgreSQL 16.16 installed via winget; `event_booking` database created; `alembic upgrade head` applied successfully (all 6 tables + enum types + constraints present).
+- App started with `uvicorn app.main:app`; `GET /health` returned `{"status":"ok","database":true}`.
+- Live curl checks: organizer/customer registration (201), duplicate email (409), wrong password (401), JWT login, `/auth/me`, organizer event creation (201), customer event creation (403), event list/detail, and availability `50/50` for a capacity-50 event.
+- Full pytest suite: **27 passed** (separate `event_booking_test` database, created and dropped per session).
+
+**Additional defect found and fixed during verification:**
+
+- SQLAlchemy native `Enum` sent the Python enum *name* (`CUSTOMER`) instead of its value (`customer`), causing `InvalidTextRepresentation` on user insert. Fixed with `values_callable` on both `UserRole` and `ReservationStatus` enum columns; no schema change was required since the migration already used lowercase values.
