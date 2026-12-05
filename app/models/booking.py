@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, UniqueConstraint
+from sqlalchemy import DateTime, ForeignKey, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -28,8 +28,12 @@ class Booking(Base, TimestampMixin):
         ForeignKey("events.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     seats: Mapped[int] = mapped_column(nullable=False)
-    status: Mapped[str] = mapped_column(default=BookingStatus.CONFIRMED, nullable=False)
-    booked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default="now()", nullable=False)
+    status: Mapped[str] = mapped_column(
+        default=BookingStatus.CONFIRMED, server_default=text("'confirmed'"), nullable=False
+    )
+    booked_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), nullable=False
+    )
 
     reservation: Mapped["Reservation"] = relationship(back_populates="booking")
     event: Mapped["Event"] = relationship(back_populates="bookings")

@@ -7,8 +7,9 @@ from app.core.security import decode_access_token
 from app.db.session import get_db
 from app.models.user import User, UserRole
 
-# Note: tokenUrl is relative to the API prefix used by the router mount.
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/login", auto_error=True)
+# Absolute path of the form-based login endpoint, as served by the app.
+# This is what Swagger UI's "Authorize" button posts to.
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/token", auto_error=True)
 
 
 def get_current_user(

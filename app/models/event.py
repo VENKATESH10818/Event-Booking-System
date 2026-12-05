@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -10,7 +10,12 @@ class Event(Base, TimestampMixin):
     __tablename__ = "events"
     __table_args__ = (
         CheckConstraint("capacity > 0", name="capacity_positive"),
-        CheckConstraint("starts_at > created_at OR starts_at IS NULL", name="starts_at_sane"),
+        # Business rule: an event cannot end before (or exactly at) its start.
+        # Events without either date are unconstrained.
+        CheckConstraint(
+            "starts_at IS NULL OR ends_at IS NULL OR ends_at > starts_at",
+            name="valid_dates",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -23,7 +28,9 @@ class Event(Base, TimestampMixin):
     starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     capacity: Mapped[int] = mapped_column(nullable=False)
-    is_active: Mapped[bool] = mapped_column(default=True, nullable=False)
+    is_active: Mapped[bool] = mapped_column(
+        default=True, server_default=text("true"), nullable=False
+    )
 
     organizer: Mapped["User"] = relationship(back_populates="events", lazy="joined")
 

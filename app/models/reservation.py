@@ -7,8 +7,6 @@ from sqlalchemy import (
     Enum,
     ForeignKey,
     Index,
-    Integer,
-    UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -47,6 +45,7 @@ class Reservation(Base, TimestampMixin):
         ),
         nullable=False,
         default=ReservationStatus.PENDING,
+        server_default="pending",
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
 

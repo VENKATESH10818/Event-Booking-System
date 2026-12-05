@@ -14,14 +14,14 @@ def register_user(db: Session, data: UserCreate) -> User:
     if existing:
         raise ConflictError("An account with this email already exists.")
 
-    # Role is accepted from the request only at registration; authorization
-    # decisions always read the role from the server-side DB record.
-    role = UserRole.ORGANIZER if data.role == "organizer" else UserRole.CUSTOMER
+    # Role is never taken from the request payload. Public registration
+    # always creates a customer; organizers are provisioned out-of-band.
+    # Authorization decisions always read the role from the DB record.
     user = User(
         email=data.email.lower(),
         full_name=data.full_name,
         hashed_password=hash_password(data.password),
-        role=role,
+        role=UserRole.CUSTOMER,
     )
     db.add(user)
     try:

@@ -86,7 +86,7 @@ Requires PostgreSQL with credentials matching `tests/conftest.py` (default `post
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| POST | `/api/v1/auth/register` | — | Create account (customer/organizer) |
+| POST | `/api/v1/auth/register` | — | Create a **customer** account (role in payload is ignored) |
 | POST | `/api/v1/auth/login` | — | Login, returns JWT (JSON body) |
 | POST | `/api/v1/auth/token` | — | Login (OAuth2 form, for Swagger) |
 | GET | `/api/v1/auth/me` | JWT | Current user |
@@ -95,3 +95,16 @@ Requires PostgreSQL with credentials matching `tests/conftest.py` (default `post
 | GET | `/api/v1/events/{id}` | — | Event details |
 | GET | `/api/v1/events/{id}/availability` | JWT | Seat availability |
 | PATCH | `/api/v1/events/{id}` | Organizer (owner) | Update event |
+
+## Organizer Provisioning (trusted process)
+
+Public registration always creates **customer** accounts; a `role` field in the
+registration payload is ignored. To make an existing account an organizer, run
+locally with database access:
+
+```bash
+python scripts/provision_organizer.py <email>
+```
+
+Authorization always reads the role from the database at request time, so a
+stale or forged JWT role claim grants nothing.

@@ -12,9 +12,16 @@ SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 
 
 def get_db() -> Generator[Session, None, None]:
-    """FastAPI dependency yielding a scoped database session."""
+    """FastAPI dependency yielding a scoped database session.
+
+    Uncommitted work in a failed request is rolled back explicitly; the
+    session is always returned to the pool.
+    """
     db = SessionLocal()
     try:
         yield db
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()

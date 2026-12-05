@@ -1,6 +1,6 @@
 import enum
 
-from sqlalchemy import Enum, String, UniqueConstraint
+from sqlalchemy import Enum, String, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -24,7 +24,9 @@ class User(Base, TimestampMixin):
         nullable=False,
         default=UserRole.CUSTOMER,
     )
-    is_active: Mapped[bool] = mapped_column(default=True, nullable=False)
+    is_active: Mapped[bool] = mapped_column(
+        default=True, server_default=text("true"), nullable=False
+    )
 
     events: Mapped[list["Event"]] = relationship(back_populates="organizer")
     reservations: Mapped[list["Reservation"]] = relationship(back_populates="user")
