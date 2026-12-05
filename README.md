@@ -1,0 +1,97 @@
+# Event Booking System — Backend
+
+A reliable, limited-capacity event booking backend built with FastAPI, PostgreSQL, and SQLAlchemy. Inventory is tracked entirely in the database (pending reservations + confirmed bookings), never in Python memory.
+
+## Implemented Features (Day 1)
+
+- User registration and login (bcrypt password hashing, JWT access tokens)
+- `customer` and `organizer` roles with server-side authorization
+- Organizer event creation with fixed capacity (validated, `capacity > 0`)
+- Public event listing and detail retrieval
+- Authenticated availability endpoint computed from reservations and bookings
+- Capacity-change protection: capacity cannot drop below confirmed seats
+- Centralized, consistent error responses (`{"error": {...}}`)
+- Alembic migrations
+- Pytest suite running against a separate PostgreSQL test database
+
+## Technology Stack
+
+- Python 3.11, FastAPI, Pydantic v2
+- PostgreSQL 16, SQLAlchemy 2.x (ORM), Alembic
+- python-jose (JWT), passlib/bcrypt
+- Pytest + httpx TestClient
+
+## Prerequisites
+
+- Python 3.11+
+- PostgreSQL 14+ running locally
+
+## Local Setup
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate            # Windows
+pip install -r requirements.txt -r requirements-dev.txt
+copy .env.example .env            # then edit values
+```
+
+## Environment Variables
+
+| Variable | Description | Example |
+|---|---|---|
+| `DATABASE_URL` | SQLAlchemy PostgreSQL URL | `postgresql+psycopg2://postgres:postgres@localhost:5432/event_booking` |
+| `JWT_SECRET_KEY` | Secret for signing JWTs (generate with `secrets.token_hex(32)`) | random hex |
+| `JWT_ALGORITHM` | JWT algorithm | `HS256` |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | Token lifetime | `60` |
+| `RESERVATION_TTL_SECONDS` | How long a seat hold stays pending | `600` |
+| `DEBUG` | Debug flag | `false` |
+
+## Database Setup
+
+Create the development database (adjust credentials as needed):
+
+```sql
+CREATE DATABASE event_booking;
+```
+
+## Migrations
+
+```bash
+alembic upgrade head        # apply all migrations
+alembic revision --autogenerate -m "describe change"
+alembic downgrade -1        # revert one migration
+```
+
+## Running the Application
+
+```bash
+uvicorn app.main:app --reload
+```
+
+- API base: `http://127.0.0.1:8000`
+- Interactive docs (Swagger): `http://127.0.0.1:8000/docs`
+- Health check (includes DB probe): `GET /health`
+
+## Running Tests
+
+Tests create and use a **separate test database** (`event_booking_test`, configurable via `DATABASE_URL` in the test environment):
+
+```bash
+pytest
+```
+
+Requires PostgreSQL with credentials matching `tests/conftest.py` (default `postgres:postgres@localhost:5432`, override via `DATABASE_URL` and the admin URL in `conftest.py`).
+
+## API Overview
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| POST | `/api/v1/auth/register` | — | Create account (customer/organizer) |
+| POST | `/api/v1/auth/login` | — | Login, returns JWT (JSON body) |
+| POST | `/api/v1/auth/token` | — | Login (OAuth2 form, for Swagger) |
+| GET | `/api/v1/auth/me` | JWT | Current user |
+| POST | `/api/v1/events` | Organizer | Create event |
+| GET | `/api/v1/events` | — | List events |
+| GET | `/api/v1/events/{id}` | — | Event details |
+| GET | `/api/v1/events/{id}/availability` | JWT | Seat availability |
+| PATCH | `/api/v1/events/{id}` | Organizer (owner) | Update event |

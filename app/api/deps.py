@@ -1,0 +1,42 @@
+from fastapi import Depends
+from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy.orm import Session
+
+from app.core.exceptions import AuthenticationError, AuthorizationError
+from app.core.security import decode_access_token
+from app.db.session import get_db
+from app.models.user import User, UserRole
+
+# Note: tokenUrl is relative to the API prefix used by the router mount.
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/login", auto_error=True)
+
+
+def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    db: Session = Depends(get_db),
+) -> User:
+    """Validate the JWT and load the server-side user record.
+
+    The role used for authorization is ALWAYS read from the database, never
+    from the token payload supplied by the client.
+    """
+    payload = decode_access_token(token)
+    if payload is None or "sub" not in payload:
+        raise AuthenticationError("Invalid or expired access token.")
+
+    try:
+        user_id = int(payload["sub"])
+    except (TypeError, ValueError):
+        raise AuthenticationError("Invalid token subject.")
+
+    user = db.get(User, user_id)
+    if user is None or not user.is_active:
+        raise AuthenticationError("User not found or deactivated.")
+    return user
+
+
+def require_organizer(user: User = Depends(get_current_user)) -> User:
+    """Dependency enforcing organizer-only endpoints server-side."""
+    if user.role != UserRole.ORGANIZER:
+        raise AuthorizationError("Organizer role required.")
+    return user
