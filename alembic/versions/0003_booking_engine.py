@@ -54,14 +54,29 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_constraint(
-        "uq_reservations_user_idempotency_key", "reservations", type_="unique"
-    )
+    from sqlalchemy import text as sa_text
+    conn = op.get_bind()
+
+    # Drop whichever reservation idempotency constraint currently exists.
+    conn.execute(sa_text(
+        "ALTER TABLE reservations "
+        "DROP CONSTRAINT IF EXISTS uq_reservations_user_event_idempotency_key"
+    ))
+    conn.execute(sa_text(
+        "ALTER TABLE reservations "
+        "DROP CONSTRAINT IF EXISTS uq_reservations_user_idempotency_key"
+    ))
     op.drop_column("reservations", "idempotency_key")
 
-    op.drop_constraint(
-        "uq_idempotency_key_user", "idempotency_records", type_="unique"
-    )
+    # Drop whichever idempotency_records constraint currently exists.
+    conn.execute(sa_text(
+        "ALTER TABLE idempotency_records "
+        "DROP CONSTRAINT IF EXISTS uq_idempotency_key_user_path"
+    ))
+    conn.execute(sa_text(
+        "ALTER TABLE idempotency_records "
+        "DROP CONSTRAINT IF EXISTS uq_idempotency_key_user"
+    ))
     op.create_index(
         "ix_idempotency_key_user",
         "idempotency_records",

@@ -25,3 +25,7 @@ htmlcov/
 Thumbs.db
 .idea/
 .vscode/
+
+# Temporary test output files
+test_*.txt
+alembic_*.txt

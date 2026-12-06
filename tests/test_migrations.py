@@ -146,7 +146,7 @@ class TestMigrations:
 
         # Version table points at the head revision.
         versions = _fetch(scratch_db, "SELECT version_num FROM alembic_version")
-        assert versions == [("0003",)]
+        assert versions == [("0005",)]
 
         # 0003: idempotency_records has a unique constraint (not just an index).
         idem_constraints = _fetch(
@@ -155,7 +155,9 @@ class TestMigrations:
             "WHERE conrelid = 'idempotency_records'::regclass AND contype = 'u'",
         )
         idem_names = {row[0] for row in idem_constraints}
-        assert "uq_idempotency_key_user" in idem_names
+        # 0005: constraint scoped to (key, user, request_path)
+        assert "uq_idempotency_key_user_path" in idem_names
+        assert "uq_idempotency_key_user" not in idem_names
 
         # 0003: reservations has the idempotency_key column.
         res_cols = _fetch(
@@ -164,6 +166,16 @@ class TestMigrations:
             "WHERE table_name = 'reservations' AND column_name = 'idempotency_key'",
         )
         assert len(res_cols) == 1
+
+        # 0004+0005: reservation idempotency is scoped to (user_id, event_id, idempotency_key).
+        res_constraints = _fetch(
+            scratch_db,
+            "SELECT conname FROM pg_constraint "
+            "WHERE conrelid = 'reservations'::regclass AND contype = 'u'",
+        )
+        res_con_names = {row[0] for row in res_constraints}
+        assert "uq_reservations_user_event_idempotency_key" in res_con_names
+        assert "uq_reservations_user_idempotency_key" not in res_con_names
 
     def test_downgrade_to_base_removes_all_schema(self, scratch_db):
         _run_alembic("upgrade", "head")
@@ -183,8 +195,8 @@ class TestMigrations:
         _run_alembic("upgrade", "head")
         _run_alembic("downgrade", "-1")
         versions = _fetch(scratch_db, "SELECT version_num FROM alembic_version")
-        assert versions == [("0002",)]
+        assert versions == [("0004",)]
 
         _run_alembic("upgrade", "head")
         versions = _fetch(scratch_db, "SELECT version_num FROM alembic_version")
-        assert versions == [("0003",)]
+        assert versions == [("0005",)]

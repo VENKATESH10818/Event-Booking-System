@@ -30,10 +30,25 @@
                                  └──────────────┘
 ```
 
+**Valid state transitions:**
+
+| From | Via | To | Notes |
+|---|---|---|---|
+| PENDING | `confirm_hold` (before expiry) | CONFIRMED | Creates a Booking row |
+| PENDING | `confirm_hold` (at/after expiry) | EXPIRED | No booking created |
+| PENDING | `cancel_hold` | CANCELLED | Inventory released |
+| PENDING | expiration worker | EXPIRED | Inventory excluded at query time immediately |
+| CONFIRMED | `cancel_booking` | CANCELLED | Inventory released exactly once |
+| CONFIRMED | `confirm_hold` (retry) | CONFIRMED | Idempotent — existing Booking returned |
+| CANCELLED | `cancel_hold` (retry) | CANCELLED | Idempotent no-op |
+| CANCELLED | `confirm_hold` | — | 409 Conflict |
+| EXPIRED | `confirm_hold` | — | 409 Conflict |
+| CANCELLED (Booking) | `cancel_booking` (retry) | CANCELLED | Idempotent no-op |
+
 **Rules:**
-- A PENDING hold that reaches `expires_at` is treated as expired in all inventory queries, whether or not the expiration worker has run.
-- A CONFIRMED reservation cannot be cancelled; its linked Booking must be cancelled instead.
-- A Booking cancellation sets both `Booking.status = cancelled` and `Reservation.status = cancelled`, releasing inventory exactly once.
+- A PENDING hold that reaches `expires_at` is treated as expired in all inventory queries immediately — the expiration worker updating the status column is eventually consistent but availability is immediately correct.
+- A CONFIRMED reservation cannot be directly cancelled; its linked Booking must be cancelled instead.
+- Cancelling a Booking sets both `Booking.status = cancelled` and `Reservation.status = cancelled`.
 
 ---
 
@@ -44,33 +59,64 @@ available_seats = capacity - active_pending_holds - confirmed_bookings
 ```
 
 Where:
-- **active_pending_holds** = `SUM(seats)` for `reservations WHERE status='pending' AND expires_at > NOW()`
+- **active_pending_holds** = `SUM(seats)` for `reservations WHERE status='pending' AND expires_at > clock_timestamp()`
 - **confirmed_bookings** = `SUM(seats)` for `bookings WHERE status='confirmed'`
 
-A CONFIRMED reservation is counted through its booking (not as a hold), so it is never double-counted. Cancelled and expired items are excluded automatically by their status filters.
+**Time source:** All inventory queries use `clock_timestamp()` — the PostgreSQL wall-clock function. This is consistent with how expiry boundaries are evaluated in `confirm_hold` and `expire_holds`. The Python-side `datetime.now()` is not used anywhere in inventory or expiry calculations.
 
-This calculation is performed live from database rows — no cached counters.
+A CONFIRMED reservation is counted through its Booking row (not as a hold), so it is never double-counted. Cancelled and expired items are excluded automatically by their status filters.
 
 ---
 
 ## PostgreSQL Locking Strategy
 
-Every inventory-changing operation follows the same three steps inside a single database transaction:
+Every inventory-changing operation follows the same three-step pattern inside a single database transaction:
 
-1. **Lock the event row** (`SELECT … FROM events WHERE id=:id FOR UPDATE OF events`)
-2. **Re-read inventory** inside the locked transaction
+1. **Lock the event row**
+   ```sql
+   SELECT … FROM events WHERE id = :id FOR UPDATE OF events
+   ```
+2. **Re-read inventory** inside the locked transaction (using `clock_timestamp()`)
 3. **Write the state change** and commit
 
-Using `FOR UPDATE OF events` restricts the lock to the events table, avoiding the `FOR UPDATE cannot be applied to the nullable side of an outer join` error from the `lazy="joined"` organizer relationship.
+`FOR UPDATE OF events` restricts the lock to the events table only. The `Event` model has `lazy="joined"` on the organizer relationship, which produces a `LEFT OUTER JOIN users`. PostgreSQL forbids `FOR UPDATE` on the nullable side of an outer join, so `OF events` is required.
+
+**Operations that hold the event lock:**
+
+| Operation | Lock point |
+|---|---|
+| `create_hold` | Before idempotency check and inventory check |
+| `confirm_hold` | Before re-reading reservation status and expiry check |
+| `cancel_hold` | Before re-reading reservation status |
+| `cancel_booking` | Before re-reading booking status |
+| `update_event` (capacity change) | Before re-reading inventory counts |
+
+**`expire_holds`** uses a bulk `UPDATE … WHERE status='pending' AND expires_at <= clock_timestamp()`. It does **not** acquire a per-event row lock because it processes all events in one statement. It is serialised with `confirm_hold` through PostgreSQL's row-level write conflict detection: if `expire_holds` tries to update a row that `confirm_hold` has already updated (or vice versa), one of them wins and the other skips that row.
 
 **What this guarantees:**
-- Two concurrent `create_hold` calls for the same event queue at step 1. The second sees the first's committed result before proceeding.
-- `confirm_hold` and `expire_holds` both acquire this lock, so they cannot both succeed on the same hold simultaneously.
-- `cancel_hold`, `cancel_booking`, and `create_hold` are all serialised by the same event-row lock.
+- Two concurrent `create_hold` calls for the same event queue at the event lock. The second sees the first's committed result.
+- `confirm_hold` and `expire_holds` cannot both succeed on the same hold because one commits the status change before the other attempts it.
+- `update_event` capacity checks see the same live inventory counts as `create_hold`.
 
 **What this does NOT guarantee:**
 - Operations on **different events** are independent and do not block each other.
-- The lock is scoped to one database transaction; it is released automatically on commit or rollback.
+- The lock is released automatically on commit or rollback.
+
+---
+
+## Time Source: `clock_timestamp()` vs `now()`
+
+PostgreSQL's `now()` returns the **transaction start time** (snapshot). If a transaction is queued behind an event-row lock for several seconds (e.g. during a 50-thread concurrency burst), `now()` will return the stale snapshot time, not the current wall-clock time.
+
+`clock_timestamp()` returns the **actual wall-clock time** at the moment of execution, regardless of when the transaction started.
+
+This system uses `clock_timestamp()` everywhere expiry is evaluated:
+- `_available_seats_locked()` in the booking service
+- `_reserved_seats_db()` in the event service
+- `confirm_hold()` expiry boundary check
+- `expire_holds()` worker condition
+
+This ensures that a hold whose `expires_at` has passed is correctly treated as expired even when the confirming transaction spent time waiting in a lock queue.
 
 ---
 
@@ -80,9 +126,9 @@ This system provides **best-effort ordering**, not strict FIFO.
 
 When multiple transactions are blocked waiting for the same event-row lock, PostgreSQL releases it to one of the waiters in an order determined by the kernel scheduler. The actual admission order may differ from the request arrival order.
 
-**Practical implication:** In a 10-user race for the last 3 seats, exactly 3 requests will succeed (inventory correctness is guaranteed), but which 3 requests succeed is not deterministic across runs.
+**Practical implication:** In a 10-user race for the last 3 seats, exactly 3 requests succeed (inventory correctness is guaranteed), but which 3 succeed is not deterministic across runs.
 
-Strict FIFO admission would require an explicit queue table with per-request sequence numbers, which is out of scope for this implementation. The documentation accurately reflects what is implemented.
+Strict FIFO would require an explicit queue table with per-request sequence numbers, which is out of scope.
 
 ---
 
@@ -94,22 +140,34 @@ Supply `X-Idempotency-Key: <uuid>` on `POST /api/v1/events/{id}/reservations`.
 
 | Scenario | Result |
 |---|---|
-| Same key, same payload (retry) | Returns original hold — no extra inventory consumed |
-| Same key, different payload | `409 Conflict` |
-| Concurrent duplicates | DB unique constraint on `(user_id, idempotency_key)` ensures exactly one hold is created; both callers receive a 2xx response pointing at the same hold |
-| No key supplied | No idempotency guarantees; each request creates a new hold |
+| Same key, same event, same seats (retry) | Returns original hold — no extra inventory consumed |
+| Same key, same event, different seats | `409 Conflict` |
+| Same key, **different event** | Independent operation — fresh hold created for the new event (key is scoped to event) |
+| Concurrent duplicates with same key+event | DB unique constraint on `(user_id, event_id, idempotency_key)` ensures exactly one hold is created; both callers receive a 2xx response pointing at the same hold |
+| No key supplied | No idempotency guarantees — each request creates a new hold |
 
-**Implementation:** An `IdempotencyRecord` row is written inside the same transaction as the `Reservation` row, containing the `request_hash` (SHA-256 of `{seats, event_id}`). On retry, the record is found first, the hash is verified, and the original `Reservation` is returned without touching inventory.
+**Key scope (migrations 0004 + 0005):**
+- **Reservations** (`0004`): `UNIQUE (user_id, event_id, idempotency_key)` — the same UUID key on event A and event B creates two independent reservations (one per event). This is correct — idempotency is scoped to the specific operation (event + user).
+- **Idempotency records** (`0005`): `UNIQUE (idempotency_key, user_id, request_path)` — `request_path` already contains the event_id (e.g. `"POST /api/v1/events/42/reservations"`), so each event's record is naturally distinct.
 
-If the idempotency record INSERT races with a concurrent duplicate (both pass the pre-check and reach the INSERT simultaneously), the unique constraint fires for one of them. That thread rolls back and re-reads the winning record.
+Together, these constraints ensure that the same key on the same event is idempotent (returns original reservation) while the same key on a different event is an independent operation (creates a new reservation).
+
+**Implementation:** The idempotency pre-check happens **after acquiring the event-row lock**. This eliminates a race window in which two concurrent requests could both find no existing idempotency record (finding `existing = None`), both pass the inventory check, and then race to insert a reservation.
+
+An `IdempotencyRecord` row is written inside the same transaction as the `Reservation` row. The record contains a `request_hash` (SHA-256 of `{seats, event_id}`). On retry, the record is found first under the event lock, the hash is verified, and the original `Reservation` is returned without touching inventory.
+
+If the `idempotency_records` INSERT still races (concurrent requests for the same event), the unique constraint fires for one and that thread re-reads and returns the winning record. The `request_path` filter in the recovery query ensures the correct event's record is returned.
 
 ### Booking Confirmation
 
-Confirmation is idempotent by virtue of the `UNIQUE` constraint on `bookings.reservation_id`. If a `Booking` already exists for the reservation, it is returned immediately without re-running any state machine logic.
+Confirmation is idempotent by virtue of the `UNIQUE` constraint on `bookings.reservation_id`. After acquiring the event lock and re-reading the reservation:
+- If status is `CONFIRMED`, the existing `Booking` is returned.
+- If status is `PENDING` and not expired, a new `Booking` is created.
+- If the `Booking` INSERT races (concurrent duplicates), the `IntegrityError` handler re-reads and returns the winning booking.
 
 ### Key Scope and Retention
 
-Idempotency keys are scoped by `(user_id, idempotency_key)` — a key used by user A does not block user B from using the same string. Keys are retained indefinitely (no TTL or cleanup in this implementation).
+Idempotency keys are scoped by `(user_id, idempotency_key)` — a key used by user A does not conflict with the same string used by user B. Keys are retained indefinitely (no TTL or cleanup in this implementation).
 
 ---
 
@@ -117,40 +175,34 @@ Idempotency keys are scoped by `(user_id, idempotency_key)` — a key used by us
 
 ### Mechanism
 
-The `BackgroundScheduler` (APScheduler) runs a job every 60 seconds:
+The `BackgroundScheduler` (APScheduler, interval 60 s) runs:
 
-```python
+```sql
 UPDATE reservations
    SET status = 'expired'
  WHERE status = 'pending'
-   AND expires_at <= NOW()
+   AND expires_at <= clock_timestamp()
 ```
-
-This uses `NOW()` from the database, not the application-server clock.
 
 ### Expiration Boundary
 
-The boundary is inclusive: `expires_at <= NOW()` means the hold has expired.
+The boundary is inclusive: `expires_at <= clock_timestamp()` means the hold has expired.
 
 This rule is applied consistently in three places:
-1. **Availability query** (`_reserved_seats`): `expires_at > NOW()` — expired holds are excluded immediately, even before the worker runs.
-2. **Confirmation** (`confirm_hold`): checks `expires_at <= db_now` while holding the event lock.
-3. **Worker** (`expire_holds`): marks expired rows with the same `<= NOW()` condition.
-
-**Consequence:** A hold is no longer countable against inventory the instant its `expires_at` passes, regardless of whether the worker has processed it. The `status` column is eventually consistent; the availability calculation is immediately consistent.
+1. **Availability query** (`_reserved_seats_db`): `expires_at > clock_timestamp()` — expired holds are excluded immediately.
+2. **Confirmation** (`confirm_hold`): checks `expires_at <= clock_timestamp()` while holding the event lock.
+3. **Worker** (`expire_holds`): same `<= clock_timestamp()` condition.
 
 ### Worker Recovery
 
-If the application restarts, APScheduler restarts on the next application startup and processes all past-due holds on its first tick (within 60 seconds). No in-memory state is lost because all expiry decisions are based on the persisted `expires_at` column.
+If the application restarts, APScheduler restarts on the next startup and processes all past-due holds on its first tick (within 60 s). No in-memory state is lost.
 
 ### Race Between Confirmation and Expiration
 
-Both `confirm_hold` and `expire_holds` acquire the event-row lock before writing. The sequence is always one of:
+Both `confirm_hold` (for the hold's event) and `expire_holds` (bulk, all events) modify the `status` column. PostgreSQL's row-level write conflict ensures exactly one wins:
 
-- **Confirm wins:** Confirm holds the lock, reads `expires_at > NOW()`, writes `CONFIRMED`, commits. Worker later reads `status = 'confirmed'` and skips the row.
-- **Expire wins:** Worker holds the lock (for a brief moment in a bulk UPDATE), marks the row `EXPIRED`, commits. Confirm then finds `expires_at <= NOW()` and returns `409`.
-
-There is no path where both succeed on the same hold.
+- **Confirm wins:** Marks `CONFIRMED`, commits. The bulk UPDATE skips rows where `status != 'pending'`.
+- **Expire wins:** Marks `EXPIRED`, commits. `confirm_hold` then finds `status = 'expired'` after its lock and returns 409.
 
 ---
 
@@ -158,24 +210,34 @@ There is no path where both succeed on the same hold.
 
 | Operation | Lock acquired | Commits | Rolls back on |
 |---|---|---|---|
-| `create_hold` | `events.id FOR UPDATE OF events` | On success | Insufficient inventory, inactive event, idempotency race |
+| `create_hold` | `events.id FOR UPDATE OF events` | On success | Inactive event, insufficient inventory, idempotency race |
 | `confirm_hold` | `events.id FOR UPDATE OF events` | On success | Expired/wrong-state hold, concurrent booking race |
 | `cancel_hold` | `events.id FOR UPDATE OF events` | On success | Wrong state |
 | `cancel_booking` | `events.id FOR UPDATE OF events` | On success | Wrong state |
+| `update_event` | `events.id FOR UPDATE OF events` | On success | Capacity below inventory, invalid dates |
 | `expire_holds` | No explicit lock (bulk UPDATE) | After UPDATE | On DB error |
 
 The `get_db` dependency rolls back automatically on any unhandled exception.
 
 ---
 
-## Ownership Enforcement
+## Authorization
 
-Ownership is derived from the JWT identity loaded from the database on every request. The user_id is never accepted from the request payload.
+**Booking operations are restricted to customer accounts.** All endpoints under `/events/{id}/reservations`, `/reservations/{id}/confirm`, `/bookings/{id}`, and `/me/*` use the `require_customer` dependency, which returns 403 if the authenticated user is an organizer.
 
-- `create_hold`: the hold is associated with `current_user.id`.
-- `confirm_hold`: checks `reservation.user_id == current_user.id` before and after acquiring the lock.
-- `cancel_hold`, `cancel_booking`, `get_booking`, `get_reservation`: ownership check before any state change.
-- `GET /me/reservations`, `GET /me/bookings`: filtered by `user_id = current_user.id` — no parameter accepted.
+Organizers use the event management API (`/events`) only.
+
+Ownership of bookings and reservations is always verified from the JWT identity loaded from the database — never from request payload fields.
+
+---
+
+## event_id URL Validation
+
+Endpoints nested under `/events/{event_id}/` validate that the reservation belongs to that event:
+- `GET /events/{event_id}/reservations/{reservation_id}` — returns 422 if mismatch
+- `DELETE /events/{event_id}/reservations/{reservation_id}` — returns 422 if mismatch
+
+The `/reservations/{reservation_id}/confirm` endpoint is not nested under an event path, so no event_id check applies there.
 
 ---
 
@@ -185,6 +247,8 @@ Ownership is derived from the JWT identity loaded from the database on every req
 |---|---|
 | Best-effort request ordering | No strict FIFO; documented above |
 | No idempotency key TTL | Keys are retained indefinitely |
-| Expiration worker interval | 60s — a hold may appear expired in inventory up to 60s before `status` column is updated |
-| Single-row event lock | High-traffic events could become a bottleneck; partitioned locking is not implemented |
+| Idempotency key scope | Scoped to `(user_id, event_id)` per event — the same UUID key may be reused independently across different events (creates separate reservations for each event) |
+| Expiration worker interval | 60 s — `status` column updated within 60 s of expiry; availability is immediately correct |
+| Single-row event lock | High-traffic events could become a bottleneck; partitioned locking not implemented |
 | No payment integration | Booking confirmation is instantaneous with no payment step |
+| `expire_holds` no per-event lock | Relies on row-level write conflict with `confirm_hold`; correct but not lock-ordered |

@@ -1,9 +1,6 @@
-from datetime import datetime, timedelta, timezone
-
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.config import get_settings
 from app.core.exceptions import AuthorizationError, NotFoundError, ValidationAppError
 from app.models.booking import Booking, BookingStatus
 from app.models.event import Event
@@ -33,45 +30,64 @@ def update_event(db: Session, organizer: User, event: Event, data: EventUpdate) 
     if event.organizer_id != organizer.id:
         raise AuthorizationError("Only the event organizer can modify this event.")
 
-    # Guard: capacity must cover confirmed bookings AND active pending holds.
-    booked = _booked_seats(db, event.id)
-    held = _reserved_seats(db, event.id)
-    required = booked + held
-    if data.capacity is not None and data.capacity < required:
-        raise ValidationAppError(
-            f"Capacity cannot be reduced below the {required} seats already "
-            f"booked ({booked}) or held by active reservations ({held})."
-        )
+    # Acquire the event-row lock first so this capacity check is serialised
+    # with concurrent create_hold / confirm_hold / cancel operations.
+    # Re-load the event inside the lock so we see the latest committed state.
+    locked_event = db.scalar(
+        select(Event)
+        .where(Event.id == event.id)
+        .with_for_update(of=Event)
+    )
 
-    # Apply only explicitly provided fields, then validate the merged result
-    # (e.g. updating starts_at alone must not conflict with the existing ends_at).
+    if data.capacity is not None:
+        # Re-read inventory inside the transaction (after acquiring lock).
+        booked = _booked_seats(db, locked_event.id)
+        held = _reserved_seats_db(db, locked_event.id)
+        required = booked + held
+        if data.capacity < required:
+            db.rollback()
+            raise ValidationAppError(
+                f"Capacity cannot be reduced below the {required} seats already "
+                f"booked ({booked}) or held by active reservations ({held})."
+            )
+
+    # Apply only explicitly provided fields, then validate merged dates.
     for field, value in data.model_dump(exclude_unset=True).items():
-        setattr(event, field, value)
+        setattr(locked_event, field, value)
 
     if (
-        event.starts_at is not None
-        and event.ends_at is not None
-        and event.ends_at <= event.starts_at
+        locked_event.starts_at is not None
+        and locked_event.ends_at is not None
+        and locked_event.ends_at <= locked_event.starts_at
     ):
         db.rollback()
         raise ValidationAppError("ends_at must be later than starts_at.")
 
     db.commit()
-    db.refresh(event)
-    return event
+    db.refresh(locked_event)
+    return locked_event
 
 
-def _reserved_seats(db: Session, event_id: int) -> int:
-    """Seats currently held by non-expired pending reservations."""
-    now = datetime.now(timezone.utc)
+def _reserved_seats_db(db: Session, event_id: int) -> int:
+    """Active pending seats — uses the DATABASE wall-clock (clock_timestamp()).
+
+    This is authoritative: it matches the same time source used by the
+    booking service so capacity checks in update_event are consistent with
+    inventory checks in create_hold / confirm_hold.
+    """
     result = db.execute(
         select(func.coalesce(func.sum(Reservation.seats), 0)).where(
             Reservation.event_id == event_id,
             Reservation.status == ReservationStatus.PENDING,
-            Reservation.expires_at > now,
+            Reservation.expires_at > func.clock_timestamp(),
         )
     )
     return int(result.scalar_one())
+
+
+def _reserved_seats(db: Session, event_id: int) -> int:
+    """Public alias kept for callers outside the locked update path."""
+    return _reserved_seats_db(db, event_id)
 
 
 def _booked_seats(db: Session, event_id: int) -> int:

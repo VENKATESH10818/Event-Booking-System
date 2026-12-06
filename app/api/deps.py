@@ -41,3 +41,16 @@ def require_organizer(user: User = Depends(get_current_user)) -> User:
     if user.role != UserRole.ORGANIZER:
         raise AuthorizationError("Organizer role required.")
     return user
+
+
+def require_customer(user: User = Depends(get_current_user)) -> User:
+    """Dependency restricting booking operations to customer accounts.
+
+    Organizers manage events, not bookings.  Attempting to use booking
+    endpoints with an organizer account returns 403.
+    """
+    if user.role != UserRole.CUSTOMER:
+        raise AuthorizationError(
+            "Booking operations are restricted to customer accounts."
+        )
+    return user

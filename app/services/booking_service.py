@@ -7,7 +7,7 @@ cancel hold/booking) follows the same three-step pattern inside a single
 database transaction:
 
   1. Lock the event row:
-       SELECT ... FROM events WHERE id = :event_id FOR UPDATE
+       SELECT ... FROM events WHERE id = :event_id FOR UPDATE OF events
      This serialises all concurrent inventory operations for the same event.
      Two simultaneous requests will queue at this lock; the second sees the
      already-committed result of the first.
@@ -17,35 +17,20 @@ database transaction:
 
   3. Write the state change and commit.
 
-Fairness policy
----------------
-PostgreSQL's row-level locking does NOT guarantee strict FIFO ordering.
-When multiple transactions block on the same row lock, PostgreSQL releases
-the lock to one of the waiting transactions in an order that is determined
-by the kernel scheduler, not by arrival time.
-
-This system therefore provides **best-effort ordering**: requests are
-processed one at a time per event, and no two requests can see each other's
-uncommitted state, but the order in which concurrent waiters are admitted
-is not guaranteed.  Strict FIFO admission would require an explicit
-queue table (e.g. a row per request with a sequence number and a
-"claimed_at" timestamp), which is out of scope for Day 2.
-
-Expiration boundary
--------------------
-Hold expiry is evaluated with the DATABASE clock (now() inside the
-transaction), not the application-server clock.  A hold is considered
-expired when its expires_at <= now() — including when the expiration worker
-has not yet updated the status column.
+Time source
+-----------
+clock_timestamp() is used (not now()) wherever a wall-clock expiry check is
+performed inside a long-running or queued transaction.  now() returns the
+snapshot time at transaction start, which can be significantly stale when
+many requests are waiting on the event-row lock.  clock_timestamp() always
+returns the current wall-clock time, giving accurate expiry decisions.
 
 Specifically:
-  - create_hold: sets expires_at = now() + TTL (database NOW())
-  - confirm_hold: checks expires_at > now() INSIDE the locked transaction
-  - expire_holds: marks PENDING rows with expires_at <= now() as EXPIRED
-
-This means confirmation and expiration can never simultaneously succeed
-on the same hold, because they both hold the event lock and both use the
-same clock source.
+  - create_hold: expires_at = clock_timestamp() + TTL
+  - confirm_hold: checks expires_at > clock_timestamp() AFTER acquiring lock
+  - _available_seats_locked: filters expires_at > clock_timestamp()
+  - expire_holds: marks PENDING rows with expires_at <= clock_timestamp()
+  - _reserved_seats (event_service): uses SELECT clock_timestamp() subquery
 
 Idempotency
 -----------
@@ -57,13 +42,20 @@ Simultaneous duplicates are resolved by the unique constraint on
 idempotency_records(idempotency_key, user_id) — the second concurrent
 INSERT will fail with IntegrityError and be retried as a lookup.
 
-Booking confirmation is idempotent by virtue of the UNIQUE constraint on
-bookings.reservation_id — a second confirm call returns the existing booking.
+The idempotency pre-check and the hold-creation both happen INSIDE the
+event-row lock.  This prevents a window where two concurrent requests both
+find no existing record, both succeed through the pre-check, and then race
+to create a reservation.
+
+Fairness policy
+---------------
+Best-effort ordering via PostgreSQL row locking.  Strict FIFO is not
+guaranteed.  See docs/concurrency-and-booking.md for details.
 """
 
 import hashlib
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError
@@ -87,13 +79,23 @@ from app.models.user import User
 # Internal helpers
 # ---------------------------------------------------------------------------
 
+def _clock_now(db: Session):
+    """Return the current wall-clock time from the database.
+
+    Uses clock_timestamp() rather than now() because now() returns the
+    transaction snapshot time, which is stale when a transaction has been
+    blocked on a row lock for any significant period.
+    """
+    return db.scalar(select(func.clock_timestamp()))
+
+
 def _lock_event(db: Session, event_id: int) -> Event:
     """Acquire a row-level exclusive lock on the event row only.
 
-    Uses SELECT … FROM events FOR UPDATE OF events to restrict locking to
-    the events table (the Event model's lazy="joined" organizer relationship
-    would otherwise include a LEFT OUTER JOIN which PostgreSQL forbids with
-    FOR UPDATE).
+    Uses FOR UPDATE OF events to restrict the lock to the events table.
+    The Event model uses lazy='joined' for the organizer relationship which
+    produces a LEFT OUTER JOIN; PostgreSQL rejects FOR UPDATE on the
+    nullable side of an outer join, so OF events is required.
     """
     event = db.scalar(
         select(Event)
@@ -106,13 +108,13 @@ def _lock_event(db: Session, event_id: int) -> Event:
 
 
 def _available_seats_locked(db: Session, event: Event) -> int:
-    """Calculate available seats using the DATABASE clock.
+    """Calculate available seats using the DATABASE wall-clock time.
 
     Must be called INSIDE a transaction that already holds the event lock.
-    Uses NOW() so the result is consistent with how confirmation and
-    expiration evaluate the expiry boundary.
+    Uses clock_timestamp() for accurate expiry evaluation even if the
+    transaction has been queued behind another transaction for some time.
     """
-    db_now = db.scalar(select(func.now()))
+    db_now = _clock_now(db)
 
     held = db.scalar(
         select(func.coalesce(func.sum(Reservation.seats), 0)).where(
@@ -151,18 +153,25 @@ def create_hold(
 ) -> Reservation:
     """Create a temporary seat hold for `seats` seats on the given event.
 
-    Concurrency: acquires a row-level exclusive lock on the event row before
-    checking or modifying inventory.
+    Idempotency pre-check and inventory check both happen AFTER acquiring
+    the event-row lock so there is no race window between them.
 
     Idempotency: if idempotency_key is provided and a matching record already
     exists, the original Reservation is returned unchanged.  If the same key
-    is reused with different payload, ConflictError is raised.
+    is reused with a different payload (seats or event_id changed), 409 is
+    returned.
     """
     settings = get_settings()
     request_path = f"POST /api/v1/events/{event_id}/reservations"
     payload_hash = _payload_hash({"seats": seats, "event_id": event_id})
 
-    # --- Idempotency: check for an existing record BEFORE locking ---
+    # --- Acquire event lock FIRST — idempotency check happens under lock ---
+    event = _lock_event(db, event_id)
+
+    if not event.is_active:
+        raise ValidationAppError("Event is not accepting reservations.")
+
+    # --- Idempotency: check for an existing record under the event lock ---
     if idempotency_key:
         existing = db.scalar(
             select(IdempotencyRecord).where(
@@ -176,19 +185,13 @@ def create_hold(
                 raise ConflictError(
                     "Idempotency key reused with a different payload."
                 )
-            # Return the original reservation
-            reservation_id = json.loads(existing.response_body or "{}")  .get("id")
-            if reservation_id:
-                orig = db.get(Reservation, reservation_id)
+            orig_id = json.loads(existing.response_body or "{}").get("id")
+            if orig_id:
+                orig = db.get(Reservation, orig_id)
                 if orig is not None:
                     return orig
 
-    # --- Acquire event lock and check inventory ---
-    event = _lock_event(db, event_id)
-
-    if not event.is_active:
-        raise ValidationAppError("Event is not accepting reservations.")
-
+    # --- Check inventory (still under event lock) ---
     available = _available_seats_locked(db, event)
     if seats > available:
         raise ConflictError(
@@ -196,9 +199,8 @@ def create_hold(
             f"{seats} requested."
         )
 
-    # --- Compute expiry using the database clock ---
-    db_now = db.scalar(select(func.now()))
-    expires_at = db_now + timedelta(seconds=settings.RESERVATION_TTL_SECONDS)
+    # --- Compute expiry using wall-clock database time ---
+    expires_at = _clock_now(db) + timedelta(seconds=settings.RESERVATION_TTL_SECONDS)
 
     reservation = Reservation(
         user_id=user.id,
@@ -215,12 +217,14 @@ def create_hold(
         db.flush()
     except IntegrityError:
         db.rollback()
-        # Unique constraint on (user_id, idempotency_key) fired — another
-        # concurrent request created the hold first.  Return that hold.
+        # Unique constraint on (user_id, event_id, idempotency_key) fired —
+        # a concurrent request already created the hold for this event.
+        # Return that hold.
         if idempotency_key:
             orig = db.scalar(
                 select(Reservation).where(
                     Reservation.user_id == user.id,
+                    Reservation.event_id == event_id,
                     Reservation.idempotency_key == idempotency_key,
                 )
             )
@@ -228,7 +232,7 @@ def create_hold(
                 return orig
         raise
 
-    # --- Write idempotency record ---
+    # --- Write idempotency record (same transaction as the reservation) ---
     if idempotency_key:
         idem = IdempotencyRecord(
             idempotency_key=idempotency_key,
@@ -243,12 +247,15 @@ def create_hold(
             db.flush()
         except IntegrityError:
             # Race: another concurrent request beat us to the idempotency
-            # record.  Roll back this hold and return theirs.
+            # record even though we checked under the lock.  Roll back and
+            # return theirs.  Filter by request_path so we scope to this
+            # specific event's operation.
             db.rollback()
             existing = db.scalar(
                 select(IdempotencyRecord).where(
                     IdempotencyRecord.idempotency_key == idempotency_key,
                     IdempotencyRecord.user_id == user.id,
+                    IdempotencyRecord.request_path == request_path,
                 )
             )
             if existing:
@@ -272,61 +279,65 @@ def confirm_hold(
     db: Session,
     user: User,
     reservation_id: int,
+    event_id: int | None = None,
     idempotency_key: str | None = None,
 ) -> Booking:
     """Confirm a pending hold, converting it to a confirmed booking.
 
-    Idempotency: safe to call multiple times with the same reservation_id.
-    If a Booking already exists for this reservation, it is returned.
+    Idempotent: if a Booking already exists for this reservation it is
+    returned (after ownership check).
 
-    Expiry boundary: evaluated with the DATABASE clock (func.now()) while
-    the event row lock is held, ensuring no race with the expiry worker.
+    State transitions allowed:
+      PENDING  → CONFIRMED  (creates Booking)
+      CONFIRMED → returns existing Booking (idempotent)
+    All other states (CANCELLED, EXPIRED) → 409 Conflict.
+
+    Expiry boundary: evaluated with clock_timestamp() AFTER acquiring the
+    event-row lock, ensuring no race with the expiry worker.
+
+    event_id parameter: when supplied (from the URL), validates that the
+    reservation belongs to that event before proceeding.
     """
-    request_path = f"POST /api/v1/reservations/{reservation_id}/confirm"
 
-    # Idempotency: return existing booking immediately if already confirmed.
-    existing_booking = db.scalar(
-        select(Booking).where(Booking.reservation_id == reservation_id)
-    )
-    if existing_booking is not None:
-        # Verify ownership even on replay.
-        if existing_booking.user_id != user.id:
-            raise AuthorizationError("Not your booking.")
-        return existing_booking
-
-    # Load the reservation (without locking yet — lock comes via event).
+    # Load reservation before acquiring lock (needs event_id for the lock).
     reservation = db.get(Reservation, reservation_id)
     if reservation is None:
         raise NotFoundError("Reservation not found.")
     if reservation.user_id != user.id:
         raise AuthorizationError("Not your reservation.")
 
-    # Acquire event lock (serialises with concurrent holds/confirms/cancels).
+    # Event ID mismatch check (when caller supplies the event_id from URL).
+    if event_id is not None and reservation.event_id != event_id:
+        raise ValidationAppError(
+            f"Reservation {reservation_id} does not belong to event {event_id}."
+        )
+
+    # Acquire event lock BEFORE re-reading the reservation or checking expiry.
     _lock_event(db, reservation.event_id)
 
-    # Re-read reservation after lock to get the freshest state.
+    # Re-read the reservation after acquiring the lock (freshest committed state).
     db.refresh(reservation)
 
-    # Evaluate expiry using the DATABASE clock.
-    db_now = db.scalar(select(func.now()))
-
+    # Idempotency: return existing booking if already confirmed.
     if reservation.status == ReservationStatus.CONFIRMED:
-        # Another concurrent request beat us; return existing booking.
-        bk = db.scalar(
+        existing_booking = db.scalar(
             select(Booking).where(Booking.reservation_id == reservation_id)
         )
-        if bk:
-            return bk
+        if existing_booking is not None:
+            if existing_booking.user_id != user.id:
+                raise AuthorizationError("Not your booking.")
+            return existing_booking
 
+    # Reject non-pending states.
     if reservation.status != ReservationStatus.PENDING:
         raise ConflictError(
             f"Reservation is in state '{reservation.status.value}' and cannot "
             "be confirmed."
         )
 
-    # Expiry check with database clock — definitive boundary.
+    # Expiry check with wall-clock database time — definitive boundary.
+    db_now = _clock_now(db)
     if reservation.expires_at <= db_now:
-        # Mark expired so subsequent callers get a clear error message.
         reservation.status = ReservationStatus.EXPIRED
         db.commit()
         raise ConflictError("Reservation has expired and can no longer be confirmed.")
@@ -347,8 +358,8 @@ def confirm_hold(
         db.flush()
     except IntegrityError:
         db.rollback()
-        # Unique constraint on bookings.reservation_id fired — concurrent
-        # request created the booking first.
+        # Unique constraint on bookings.reservation_id fired — another
+        # concurrent request created the booking first.
         existing_booking = db.scalar(
             select(Booking).where(Booking.reservation_id == reservation_id)
         )
@@ -365,18 +376,29 @@ def confirm_hold(
 # Hold cancellation
 # ---------------------------------------------------------------------------
 
-def cancel_hold(db: Session, user: User, reservation_id: int) -> Reservation:
+def cancel_hold(
+    db: Session,
+    user: User,
+    reservation_id: int,
+    event_id: int | None = None,
+) -> Reservation:
     """Cancel an active hold, releasing its inventory.
 
-    Only PENDING holds may be cancelled.  Confirmed or expired holds cannot
-    be cancelled (a confirmed booking must be cancelled instead).
-    Idempotent: cancelling an already-cancelled hold is a no-op.
+    Only PENDING holds may be cancelled.  CANCELLED is idempotent.
+    CONFIRMED, EXPIRED → 409.
+
+    event_id: when supplied, validates the reservation belongs to that event.
     """
     reservation = db.get(Reservation, reservation_id)
     if reservation is None:
         raise NotFoundError("Reservation not found.")
     if reservation.user_id != user.id:
         raise AuthorizationError("Not your reservation.")
+
+    if event_id is not None and reservation.event_id != event_id:
+        raise ValidationAppError(
+            f"Reservation {reservation_id} does not belong to event {event_id}."
+        )
 
     if reservation.status == ReservationStatus.CANCELLED:
         return reservation  # idempotent
@@ -390,7 +412,7 @@ def cancel_hold(db: Session, user: User, reservation_id: int) -> Reservation:
     _lock_event(db, reservation.event_id)
     db.refresh(reservation)
 
-    # Re-check after lock — might have been confirmed or expired between our
+    # Re-check after lock — might have been confirmed or expired between the
     # earlier read and acquiring the lock.
     if reservation.status == ReservationStatus.CANCELLED:
         return reservation
@@ -457,14 +479,14 @@ def cancel_booking(db: Session, user: User, booking_id: int) -> Booking:
 def expire_holds(db: Session) -> int:
     """Mark all PENDING holds whose expires_at has passed as EXPIRED.
 
-    Uses the database clock (now()) for consistent evaluation.
+    Uses clock_timestamp() for accurate wall-clock evaluation.
     Returns the count of holds that were expired.
     """
     result = db.execute(
         update(Reservation)
         .where(
             Reservation.status == ReservationStatus.PENDING,
-            Reservation.expires_at <= func.now(),
+            Reservation.expires_at <= func.clock_timestamp(),
         )
         .values(status=ReservationStatus.EXPIRED)
         .execution_options(synchronize_session="fetch")
@@ -478,13 +500,20 @@ def expire_holds(db: Session) -> int:
 # ---------------------------------------------------------------------------
 
 def get_reservation_or_404(
-    db: Session, reservation_id: int, user: User
+    db: Session,
+    reservation_id: int,
+    user: User,
+    event_id: int | None = None,
 ) -> Reservation:
     reservation = db.get(Reservation, reservation_id)
     if reservation is None:
         raise NotFoundError("Reservation not found.")
     if reservation.user_id != user.id:
         raise AuthorizationError("Not your reservation.")
+    if event_id is not None and reservation.event_id != event_id:
+        raise ValidationAppError(
+            f"Reservation {reservation_id} does not belong to event {event_id}."
+        )
     return reservation
 
 

@@ -17,12 +17,15 @@ A reliable, limited-capacity event booking backend built with FastAPI, PostgreSQ
 ## Implemented Features (Day 2)
 
 - **Seat holds**: Customers create temporary holds with a configurable TTL (`RESERVATION_TTL_SECONDS`, default 10 min)
-- **Concurrency-safe**: PostgreSQL row-level `SELECT … FOR UPDATE OF events` prevents overselling under concurrent requests
-- **Hold confirmation**: Converts a pending hold to a confirmed booking atomically
+- **Concurrency-safe**: PostgreSQL row-level `SELECT … FOR UPDATE OF events` prevents overselling; event lock is acquired **before** inventory checks and idempotency checks
+- **Hold confirmation**: Converts a pending hold to a confirmed booking atomically; uses `clock_timestamp()` for expiry boundary (not transaction snapshot `now()`)
 - **Cancellation**: Hold and booking cancellation, releasing inventory exactly once
-- **Idempotent holds**: Supply `X-Idempotency-Key` header; duplicate requests return the original hold, not a second one
-- **Expiration worker**: APScheduler job marks expired holds using the database clock every 60 seconds; expired holds are excluded from availability immediately at query time (before the worker runs)
+- **Idempotent holds**: Supply `X-Idempotency-Key` header; idempotency check runs under the event lock to close the race window; duplicate requests (same key + same event) return the original hold; same key on a different event creates an independent hold
+- **Expiration worker**: APScheduler job marks expired holds using `clock_timestamp()` every 60 seconds; expired holds excluded from availability immediately at query time
+- **Customer-only booking**: All booking endpoints are restricted to `customer` accounts via `require_customer` dependency; organizers cannot create or manage bookings
+- **event_id URL validation**: Reservation endpoints nested under `/events/{id}/` validate the reservation belongs to that event (422 on mismatch)
 - **My bookings / reservations**: Customers retrieve their own holds and bookings; ownership enforced from the JWT identity
+- **Consistent DB time**: `clock_timestamp()` used throughout — booking service, event service capacity checks, expiry worker — no Python `datetime.now()` in inventory calculations
 - **Fairness policy**: Best-effort ordering via PostgreSQL row locking; no strict FIFO (see `docs/concurrency-and-booking.md`)
 
 ## Technology Stack
@@ -102,17 +105,19 @@ Concurrency tests use real threads with independent database connections. They d
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | POST | `/api/v1/events/{id}/reservations` | Customer JWT | Create a seat hold |
-| GET | `/api/v1/events/{id}/reservations/{rid}` | Owner JWT | Get a reservation |
-| DELETE | `/api/v1/events/{id}/reservations/{rid}` | Owner JWT | Cancel a hold |
-| POST | `/api/v1/reservations/{rid}/confirm` | Owner JWT | Confirm hold → booking |
+| GET | `/api/v1/events/{id}/reservations/{rid}` | Owner Customer JWT | Get a reservation (validates event_id match) |
+| DELETE | `/api/v1/events/{id}/reservations/{rid}` | Owner Customer JWT | Cancel a hold (validates event_id match) |
+| POST | `/api/v1/reservations/{rid}/confirm` | Owner Customer JWT | Confirm hold → booking |
 | GET | `/api/v1/me/reservations` | Customer JWT | List my holds |
 | GET | `/api/v1/me/bookings` | Customer JWT | List my bookings |
-| GET | `/api/v1/bookings/{id}` | Owner JWT | Get a booking |
-| DELETE | `/api/v1/bookings/{id}` | Owner JWT | Cancel a booking |
+| GET | `/api/v1/bookings/{id}` | Owner Customer JWT | Get a booking |
+| DELETE | `/api/v1/bookings/{id}` | Owner Customer JWT | Cancel a booking |
 
 **Idempotency:** Send `X-Idempotency-Key: <uuid>` on hold creation to make retries safe.
 
-See [`docs/concurrency-and-booking.md`](docs/concurrency-and-booking.md) for locking strategy, fairness policy, expiration boundary, and inventory rules.
+**Customer-only:** All booking endpoints return 403 for organizer accounts.
+
+See [`docs/concurrency-and-booking.md`](docs/concurrency-and-booking.md) for locking strategy, `clock_timestamp()` time source, fairness policy, expiration boundary, idempotency, and inventory rules.
 
 ## API Overview
 
