@@ -1,0 +1,164 @@
+"""Booking API: seat holds (reservations) and confirmed bookings.
+
+Endpoints
+---------
+POST   /events/{event_id}/reservations       — create a seat hold
+GET    /events/{event_id}/reservations/{id}  — get a reservation (owner only)
+DELETE /events/{event_id}/reservations/{id}  — cancel a hold (owner only)
+POST   /reservations/{id}/confirm            — confirm a hold → booking
+GET    /me/reservations                      — list caller's holds
+GET    /me/bookings                          — list caller's bookings
+GET    /bookings/{id}                        — get a booking (owner only)
+DELETE /bookings/{id}                        — cancel a booking (owner only)
+"""
+from fastapi import APIRouter, Depends, Header, status
+from sqlalchemy.orm import Session
+
+from app.api.deps import get_current_user
+from app.db.session import get_db
+from app.models.user import User
+from app.schemas.booking import (
+    BookingListOut,
+    BookingOut,
+    HoldRequest,
+    ReservationListOut,
+    ReservationOut,
+)
+from app.services import booking_service
+
+router = APIRouter(tags=["bookings"])
+
+
+# ---------------------------------------------------------------------------
+# Holds / Reservations
+# ---------------------------------------------------------------------------
+
+@router.post(
+    "/events/{event_id}/reservations",
+    response_model=ReservationOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a seat hold",
+)
+def create_reservation(
+    event_id: int,
+    data: HoldRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    x_idempotency_key: str | None = Header(default=None, alias="X-Idempotency-Key"),
+):
+    """Hold seats on an event.  Supply **X-Idempotency-Key** to make retries safe."""
+    return booking_service.create_hold(
+        db, current_user, event_id, data.seats, idempotency_key=x_idempotency_key
+    )
+
+
+@router.get(
+    "/events/{event_id}/reservations/{reservation_id}",
+    response_model=ReservationOut,
+    summary="Get a reservation",
+)
+def get_reservation(
+    event_id: int,
+    reservation_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return booking_service.get_reservation_or_404(db, reservation_id, current_user)
+
+
+@router.delete(
+    "/events/{event_id}/reservations/{reservation_id}",
+    response_model=ReservationOut,
+    summary="Cancel a seat hold",
+)
+def cancel_reservation(
+    event_id: int,
+    reservation_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Cancel an active hold, returning its seats to the available pool."""
+    return booking_service.cancel_hold(db, current_user, reservation_id)
+
+
+@router.post(
+    "/reservations/{reservation_id}/confirm",
+    response_model=BookingOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Confirm a hold into a booking",
+)
+def confirm_reservation(
+    reservation_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    x_idempotency_key: str | None = Header(default=None, alias="X-Idempotency-Key"),
+):
+    """Convert a pending hold into a confirmed booking.
+
+    Safe to call multiple times with the same reservation — returns the
+    existing booking on replay.
+    """
+    return booking_service.confirm_hold(
+        db, current_user, reservation_id, idempotency_key=x_idempotency_key
+    )
+
+
+# ---------------------------------------------------------------------------
+# "My" endpoints — derived from JWT identity
+# ---------------------------------------------------------------------------
+
+@router.get(
+    "/me/reservations",
+    response_model=ReservationListOut,
+    summary="List my reservations",
+)
+def list_my_reservations(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    items, total = booking_service.list_user_reservations(db, current_user)
+    return {"items": items, "total": total}
+
+
+@router.get(
+    "/me/bookings",
+    response_model=BookingListOut,
+    summary="List my bookings",
+)
+def list_my_bookings(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    items, total = booking_service.list_user_bookings(db, current_user)
+    return {"items": items, "total": total}
+
+
+# ---------------------------------------------------------------------------
+# Booking management
+# ---------------------------------------------------------------------------
+
+@router.get(
+    "/bookings/{booking_id}",
+    response_model=BookingOut,
+    summary="Get a booking",
+)
+def get_booking(
+    booking_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return booking_service.get_booking_or_404(db, booking_id, current_user)
+
+
+@router.delete(
+    "/bookings/{booking_id}",
+    response_model=BookingOut,
+    summary="Cancel a booking",
+)
+def cancel_booking(
+    booking_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Cancel a confirmed booking, releasing its seats."""
+    return booking_service.cancel_booking(db, current_user, booking_id)

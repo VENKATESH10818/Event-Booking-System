@@ -14,6 +14,17 @@ A reliable, limited-capacity event booking backend built with FastAPI, PostgreSQ
 - Alembic migrations
 - Pytest suite running against a separate PostgreSQL test database
 
+## Implemented Features (Day 2)
+
+- **Seat holds**: Customers create temporary holds with a configurable TTL (`RESERVATION_TTL_SECONDS`, default 10 min)
+- **Concurrency-safe**: PostgreSQL row-level `SELECT … FOR UPDATE OF events` prevents overselling under concurrent requests
+- **Hold confirmation**: Converts a pending hold to a confirmed booking atomically
+- **Cancellation**: Hold and booking cancellation, releasing inventory exactly once
+- **Idempotent holds**: Supply `X-Idempotency-Key` header; duplicate requests return the original hold, not a second one
+- **Expiration worker**: APScheduler job marks expired holds using the database clock every 60 seconds; expired holds are excluded from availability immediately at query time (before the worker runs)
+- **My bookings / reservations**: Customers retrieve their own holds and bookings; ownership enforced from the JWT identity
+- **Fairness policy**: Best-effort ordering via PostgreSQL row locking; no strict FIFO (see `docs/concurrency-and-booking.md`)
+
 ## Technology Stack
 
 - Python 3.11, FastAPI, Pydantic v2
@@ -74,13 +85,34 @@ uvicorn app.main:app --reload
 
 ## Running Tests
 
-Tests create and use a **separate test database** (`event_booking_test`, configurable via `DATABASE_URL` in the test environment):
+Tests create and use a **separate test database** (`event_booking_test`, configurable via `DATABASE_URL` in the test environment). The session fixture applies real Alembic migrations before running tests.
 
 ```bash
-pytest
+pytest                            # run all tests
+pytest tests/test_bookings.py     # Day 2 booking engine tests only
+pytest tests/test_migrations.py   # migration up/down verification
 ```
 
 Requires PostgreSQL with credentials matching `tests/conftest.py` (default `postgres:postgres@localhost:5432`, override via `DATABASE_URL` and the admin URL in `conftest.py`).
+
+Concurrency tests use real threads with independent database connections. They do not use mocks, SQLite, or artificial delays.
+
+## Booking API Overview (Day 2)
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| POST | `/api/v1/events/{id}/reservations` | Customer JWT | Create a seat hold |
+| GET | `/api/v1/events/{id}/reservations/{rid}` | Owner JWT | Get a reservation |
+| DELETE | `/api/v1/events/{id}/reservations/{rid}` | Owner JWT | Cancel a hold |
+| POST | `/api/v1/reservations/{rid}/confirm` | Owner JWT | Confirm hold → booking |
+| GET | `/api/v1/me/reservations` | Customer JWT | List my holds |
+| GET | `/api/v1/me/bookings` | Customer JWT | List my bookings |
+| GET | `/api/v1/bookings/{id}` | Owner JWT | Get a booking |
+| DELETE | `/api/v1/bookings/{id}` | Owner JWT | Cancel a booking |
+
+**Idempotency:** Send `X-Idempotency-Key: <uuid>` on hold creation to make retries safe.
+
+See [`docs/concurrency-and-booking.md`](docs/concurrency-and-booking.md) for locking strategy, fairness policy, expiration boundary, and inventory rules.
 
 ## API Overview
 

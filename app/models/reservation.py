@@ -7,6 +7,8 @@ from sqlalchemy import (
     Enum,
     ForeignKey,
     Index,
+    String,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -26,6 +28,11 @@ class Reservation(Base, TimestampMixin):
     __tablename__ = "reservations"
     __table_args__ = (
         CheckConstraint("seats > 0", name="seats_positive"),
+        # Prevents the same idempotency key creating two holds for one user.
+        UniqueConstraint(
+            "user_id", "idempotency_key",
+            name="uq_reservations_user_idempotency_key",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -48,6 +55,7 @@ class Reservation(Base, TimestampMixin):
         server_default="pending",
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
     user: Mapped["User"] = relationship(back_populates="reservations")
     event: Mapped["Event"] = relationship(back_populates="reservations")

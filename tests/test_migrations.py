@@ -146,7 +146,24 @@ class TestMigrations:
 
         # Version table points at the head revision.
         versions = _fetch(scratch_db, "SELECT version_num FROM alembic_version")
-        assert versions == [("0002",)]
+        assert versions == [("0003",)]
+
+        # 0003: idempotency_records has a unique constraint (not just an index).
+        idem_constraints = _fetch(
+            scratch_db,
+            "SELECT conname FROM pg_constraint "
+            "WHERE conrelid = 'idempotency_records'::regclass AND contype = 'u'",
+        )
+        idem_names = {row[0] for row in idem_constraints}
+        assert "uq_idempotency_key_user" in idem_names
+
+        # 0003: reservations has the idempotency_key column.
+        res_cols = _fetch(
+            scratch_db,
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = 'reservations' AND column_name = 'idempotency_key'",
+        )
+        assert len(res_cols) == 1
 
     def test_downgrade_to_base_removes_all_schema(self, scratch_db):
         _run_alembic("upgrade", "head")
@@ -166,8 +183,8 @@ class TestMigrations:
         _run_alembic("upgrade", "head")
         _run_alembic("downgrade", "-1")
         versions = _fetch(scratch_db, "SELECT version_num FROM alembic_version")
-        assert versions == [("0001",)]
+        assert versions == [("0002",)]
 
         _run_alembic("upgrade", "head")
         versions = _fetch(scratch_db, "SELECT version_num FROM alembic_version")
-        assert versions == [("0002",)]
+        assert versions == [("0003",)]
