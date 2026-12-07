@@ -34,13 +34,12 @@ Specifically:
 
 Idempotency
 -----------
-Hold creation accepts an optional X-Idempotency-Key header.  The key is
-scoped by (user_id, idempotency_key) in the idempotency_records table.
-Duplicate requests with the same key return the original hold.
-Duplicate requests with the same key but different payload return 409.
+Hold creation accepts an optional X-Idempotency-Key header. The key is
+scoped by (user_id, idempotency_key), across all events. Duplicate requests
+with the same key and payload return the original hold; reuse with any
+different payload, including a different event, returns 409.
 Simultaneous duplicates are resolved by the unique constraint on
-idempotency_records(idempotency_key, user_id) — the second concurrent
-INSERT will fail with IntegrityError and be retried as a lookup.
+idempotency_records(idempotency_key, user_id).
 
 The idempotency pre-check and the hold-creation both happen INSIDE the
 event-row lock.  This prevents a window where two concurrent requests both
@@ -140,6 +139,89 @@ def _payload_hash(data: dict) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def _reservation_response(reservation: Reservation) -> dict:
+    return {
+        "id": reservation.id,
+        "event_id": reservation.event_id,
+        "seats": reservation.seats,
+        "status": reservation.status.value,
+        "expires_at": reservation.expires_at.isoformat(),
+        "created_at": reservation.created_at.isoformat(),
+    }
+
+
+def _booking_response(booking: Booking) -> dict:
+    return {
+        "id": booking.id,
+        "reservation_id": booking.reservation_id,
+        "event_id": booking.event_id,
+        "seats": booking.seats,
+        "status": booking.status,
+        "booked_at": booking.booked_at.isoformat(),
+        "created_at": booking.created_at.isoformat(),
+    }
+
+
+def _replay_idempotency_record(
+    db: Session,
+    record: IdempotencyRecord,
+    request_hash: str,
+    result_model,
+    response_fields: set[str],
+):
+    if record.request_hash != request_hash:
+        raise ConflictError("Idempotency key reused with a different payload.")
+
+    response = json.loads(record.response_body or "{}")
+    if response_fields.issubset(response):
+        return response
+
+    result_id = response.get("id")
+    result = db.get(result_model, result_id) if result_id else None
+    if result is None:
+        raise ConflictError("The original idempotency result is no longer available.")
+    return result
+
+
+def _store_idempotency_record(
+    db: Session,
+    user: User,
+    key: str,
+    request_path: str,
+    request_hash: str,
+    response_status: int,
+    response_body: dict,
+    result_model,
+    response_fields: set[str],
+):
+    db.add(
+        IdempotencyRecord(
+            idempotency_key=key,
+            user_id=user.id,
+            request_path=request_path,
+            request_hash=request_hash,
+            response_status=response_status,
+            response_body=json.dumps(response_body),
+        )
+    )
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(
+            select(IdempotencyRecord).where(
+                IdempotencyRecord.idempotency_key == key,
+                IdempotencyRecord.user_id == user.id,
+            )
+        )
+        if existing is None:
+            raise
+        return _replay_idempotency_record(
+            db, existing, request_hash, result_model, response_fields
+        )
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Hold (reservation) creation
 # ---------------------------------------------------------------------------
@@ -150,16 +232,16 @@ def create_hold(
     event_id: int,
     seats: int,
     idempotency_key: str | None = None,
-) -> Reservation:
+) -> Reservation | dict[str, int | str]:
     """Create a temporary seat hold for `seats` seats on the given event.
 
     Idempotency pre-check and inventory check both happen AFTER acquiring
     the event-row lock so there is no race window between them.
 
     Idempotency: if idempotency_key is provided and a matching record already
-    exists, the original Reservation is returned unchanged.  If the same key
-    is reused with a different payload (seats or event_id changed), 409 is
-    returned.
+    exists for this user, the original Reservation is returned unchanged. If
+    the key is reused with a different payload (including a different event),
+    409 is returned.
     """
     settings = get_settings()
     request_path = f"POST /api/v1/events/{event_id}/reservations"
@@ -168,28 +250,25 @@ def create_hold(
     # --- Acquire event lock FIRST — idempotency check happens under lock ---
     event = _lock_event(db, event_id)
 
-    if not event.is_active:
-        raise ValidationAppError("Event is not accepting reservations.")
-
-    # --- Idempotency: check for an existing record under the event lock ---
+    # --- Idempotency: keys are user-global, not event-path scoped ---
     if idempotency_key:
         existing = db.scalar(
             select(IdempotencyRecord).where(
                 IdempotencyRecord.idempotency_key == idempotency_key,
                 IdempotencyRecord.user_id == user.id,
-                IdempotencyRecord.request_path == request_path,
             )
         )
         if existing is not None:
-            if existing.request_hash != payload_hash:
-                raise ConflictError(
-                    "Idempotency key reused with a different payload."
-                )
-            orig_id = json.loads(existing.response_body or "{}").get("id")
-            if orig_id:
-                orig = db.get(Reservation, orig_id)
-                if orig is not None:
-                    return orig
+            return _replay_idempotency_record(
+                db,
+                existing,
+                payload_hash,
+                Reservation,
+                {"id", "event_id", "seats", "status", "expires_at", "created_at"},
+            )
+
+    if not event.is_active:
+        raise ValidationAppError("Event is not accepting reservations.")
 
     # --- Check inventory (still under event lock) ---
     available = _available_seats_locked(db, event)
@@ -217,9 +296,8 @@ def create_hold(
         db.flush()
     except IntegrityError:
         db.rollback()
-        # Unique constraint on (user_id, event_id, idempotency_key) fired —
-        # a concurrent request already created the hold for this event.
-        # Return that hold.
+        # A concurrent request already created this user's hold with this
+        # key. Return it only when its payload is identical.
         if idempotency_key:
             orig = db.scalar(
                 select(Reservation).where(
@@ -229,42 +307,30 @@ def create_hold(
                 )
             )
             if orig is not None:
+                if orig.seats != seats:
+                    raise ConflictError(
+                        "Idempotency key reused with a different payload."
+                    )
                 return orig
         raise
 
-    # --- Write idempotency record (same transaction as the reservation) ---
+    db.refresh(reservation)
+
+    # --- Write the original response with the reservation in one transaction ---
     if idempotency_key:
-        idem = IdempotencyRecord(
-            idempotency_key=idempotency_key,
-            user_id=user.id,
-            request_path=request_path,
-            request_hash=payload_hash,
-            response_status=201,
-            response_body=json.dumps({"id": reservation.id}),
+        replay = _store_idempotency_record(
+            db,
+            user,
+            idempotency_key,
+            request_path,
+            payload_hash,
+            201,
+            _reservation_response(reservation),
+            Reservation,
+            {"id", "event_id", "seats", "status", "expires_at", "created_at"},
         )
-        db.add(idem)
-        try:
-            db.flush()
-        except IntegrityError:
-            # Race: another concurrent request beat us to the idempotency
-            # record even though we checked under the lock.  Roll back and
-            # return theirs.  Filter by request_path so we scope to this
-            # specific event's operation.
-            db.rollback()
-            existing = db.scalar(
-                select(IdempotencyRecord).where(
-                    IdempotencyRecord.idempotency_key == idempotency_key,
-                    IdempotencyRecord.user_id == user.id,
-                    IdempotencyRecord.request_path == request_path,
-                )
-            )
-            if existing:
-                orig_id = json.loads(existing.response_body or "{}").get("id")
-                if orig_id:
-                    orig = db.get(Reservation, orig_id)
-                    if orig:
-                        return orig
-            raise
+        if replay is not None:
+            return replay
 
     db.commit()
     db.refresh(reservation)
@@ -281,7 +347,7 @@ def confirm_hold(
     reservation_id: int,
     event_id: int | None = None,
     idempotency_key: str | None = None,
-) -> Booking:
+) -> Booking | dict[str, int | str]:
     """Confirm a pending hold, converting it to a confirmed booking.
 
     Idempotent: if a Booking already exists for this reservation it is
@@ -318,6 +384,26 @@ def confirm_hold(
     # Re-read the reservation after acquiring the lock (freshest committed state).
     db.refresh(reservation)
 
+    request_path = f"POST /api/v1/reservations/{reservation_id}/confirm"
+    payload_hash = _payload_hash(
+        {"operation": "confirm_hold", "reservation_id": reservation_id}
+    )
+    response_fields = {
+        "id", "reservation_id", "event_id", "seats", "status", "booked_at", "created_at"
+    }
+
+    if idempotency_key:
+        existing_record = db.scalar(
+            select(IdempotencyRecord).where(
+                IdempotencyRecord.idempotency_key == idempotency_key,
+                IdempotencyRecord.user_id == user.id,
+            )
+        )
+        if existing_record is not None:
+            return _replay_idempotency_record(
+                db, existing_record, payload_hash, Booking, response_fields
+            )
+
     # Idempotency: return existing booking if already confirmed.
     if reservation.status == ReservationStatus.CONFIRMED:
         existing_booking = db.scalar(
@@ -326,6 +412,22 @@ def confirm_hold(
         if existing_booking is not None:
             if existing_booking.user_id != user.id:
                 raise AuthorizationError("Not your booking.")
+            if idempotency_key:
+                db.refresh(existing_booking)
+                replay = _store_idempotency_record(
+                    db,
+                    user,
+                    idempotency_key,
+                    request_path,
+                    payload_hash,
+                    201,
+                    _booking_response(existing_booking),
+                    Booking,
+                    response_fields,
+                )
+                if replay is not None:
+                    return replay
+                db.commit()
             return existing_booking
 
     # Reject non-pending states.
@@ -366,6 +468,22 @@ def confirm_hold(
         if existing_booking and existing_booking.user_id == user.id:
             return existing_booking
         raise
+
+    db.refresh(booking)
+    if idempotency_key:
+        replay = _store_idempotency_record(
+            db,
+            user,
+            idempotency_key,
+            request_path,
+            payload_hash,
+            201,
+            _booking_response(booking),
+            Booking,
+            response_fields,
+        )
+        if replay is not None:
+            return replay
 
     db.commit()
     db.refresh(booking)
@@ -479,20 +597,37 @@ def cancel_booking(db: Session, user: User, booking_id: int) -> Booking:
 def expire_holds(db: Session) -> int:
     """Mark all PENDING holds whose expires_at has passed as EXPIRED.
 
-    Uses clock_timestamp() for accurate wall-clock evaluation.
+    Locks each affected event before updating reservations, using the same
+    event-row lock as confirmation and other inventory transitions.
     Returns the count of holds that were expired.
     """
-    result = db.execute(
-        update(Reservation)
+    event_ids = db.scalars(
+        select(Reservation.event_id)
         .where(
             Reservation.status == ReservationStatus.PENDING,
             Reservation.expires_at <= func.clock_timestamp(),
         )
-        .values(status=ReservationStatus.EXPIRED)
-        .execution_options(synchronize_session="fetch")
-    )
+        .distinct()
+        .order_by(Reservation.event_id)
+    ).all()
+
+    expired_count = 0
+    for event_id in event_ids:
+        _lock_event(db, event_id)
+        result = db.execute(
+            update(Reservation)
+            .where(
+                Reservation.event_id == event_id,
+                Reservation.status == ReservationStatus.PENDING,
+                Reservation.expires_at <= func.clock_timestamp(),
+            )
+            .values(status=ReservationStatus.EXPIRED)
+            .execution_options(synchronize_session="fetch")
+        )
+        expired_count += result.rowcount or 0
+
     db.commit()
-    return result.rowcount
+    return expired_count
 
 
 # ---------------------------------------------------------------------------

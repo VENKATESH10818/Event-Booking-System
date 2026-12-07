@@ -28,9 +28,8 @@ class Reservation(Base, TimestampMixin):
     __tablename__ = "reservations"
     __table_args__ = (
         CheckConstraint("seats > 0", name="seats_positive"),
-        # Idempotency key is scoped per (user, event): the same key may be
-        # reused across different events independently.  Within the same event
-        # the key guarantees exactly-once hold creation.
+        # This per-event constraint is a secondary safeguard; the
+        # idempotency_records constraint enforces user-global key uniqueness.
         UniqueConstraint(
             "user_id", "event_id", "idempotency_key",
             name="uq_reservations_user_event_idempotency_key",

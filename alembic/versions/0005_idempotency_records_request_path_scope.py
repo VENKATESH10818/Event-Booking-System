@@ -1,4 +1,4 @@
-"""Scope idempotency_records uniqueness to include request_path
+"""Historically scope idempotency_records uniqueness to request_path.
 
 Revision ID: 0005
 Revises: 0004
@@ -10,13 +10,12 @@ different event, the idempotency record INSERT for event B would fire the
 constraint (finding event A's record), and the IntegrityError handler
 would return event A's reservation — wrong behaviour.
 
-Fix: change the unique constraint to (idempotency_key, user_id, request_path).
-The request_path already embeds the event_id (e.g.
-"POST /api/v1/events/42/reservations"), so records for different events
-are naturally distinct.
+This historical change allowed a key to be reused on another event. Migration
+0006 restores user-global uniqueness to meet the assignment's idempotency
+policy.
 
-This is consistent with the lookup query in create_hold which already
-filters on request_path.
+At this revision, lookups were request-path scoped; current lookups are
+user-global.
 """
 from alembic import op
 

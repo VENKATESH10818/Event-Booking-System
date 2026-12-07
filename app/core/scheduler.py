@@ -11,9 +11,9 @@ tick — no state is kept in memory.
 
 Relationship to confirmation:
   Both expire_holds and confirm_hold lock the event row before writing, so
-  they cannot simultaneously operate on the same hold.  If expire_holds
-  fires while confirm_hold is executing, it blocks until the confirmation
-  commits (and then finds the hold already CONFIRMED, skipping it).
+  they cannot simultaneously operate on the same hold. If expire_holds fires
+  while confirm_hold is executing, it blocks until the confirmation commits
+  and then skips the now-CONFIRMED hold.
 """
 import logging
 

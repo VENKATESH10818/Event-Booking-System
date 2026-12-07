@@ -1,4 +1,4 @@
-"""Scope reservation idempotency_key uniqueness to (user_id, event_id)
+"""Historically scope reservation idempotency_key to (user_id, event_id).
 
 Revision ID: 0004
 Revises: 0003
@@ -10,14 +10,11 @@ that using the same idempotency key for a hold on event A and then for a
 hold on event B would silently return the event A reservation instead of
 rejecting with 409.
 
-Fix: change the constraint to (user_id, event_id, idempotency_key) so that
-idempotency is correctly scoped per event.  The same key on the same event
-still returns the original reservation; the same key on a different event is
-treated as a new, independent operation.
+This historical change is retained as a secondary duplicate-hold safeguard.
+The API's user-global idempotency policy is restored by migration 0006.
 
-The idempotency_records table is unaffected: its (idempotency_key, user_id)
-unique constraint is correct because the request_path column already embeds
-the event_id, making each event's record distinct.
+The idempotency_records key scope was subsequently changed in migration 0005
+and restored to user-global scope in migration 0006.
 """
 from alembic import op
 
