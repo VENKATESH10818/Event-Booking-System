@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -15,15 +16,17 @@ class Settings(BaseSettings):
     DEBUG: bool = False
 
     # Database
-    DATABASE_URL: str = "postgresql+psycopg2://postgres:postgres@localhost:5432/event_booking"
+    DATABASE_URL: str
 
     # Security
-    JWT_SECRET_KEY: str = "change-me-in-production"
+    JWT_SECRET_KEY: str
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
 
     # Booking domain
-    RESERVATION_TTL_SECONDS: int = 600  # how long a temporary hold stays active
+    RESERVATION_TTL_SECONDS: int = Field(
+        default=300, gt=0, description="How long a temporary hold stays active"
+    )
 
 
 @lru_cache

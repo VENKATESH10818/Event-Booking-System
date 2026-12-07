@@ -23,7 +23,7 @@ Genuine, dated records of AI interactions used to build this project. No entries
 - Replaced a mis-keyed `AuthorizationError` (403) with `422 validation_error` for capacity-below-bookings, and wrote the test to insert a real reservation+booking pair rather than an invalid booking row.
 - Added an OAuth2 form-encoded login endpoint (`/auth/token`) so Swagger UI's Authorize button works.
 
-**Commit:** See `git log` for the Day 1 commits (commit links to be appended when pushed to a remote).
+**Local commits:** `2aaf420af970312d338c24a2f63f012ecd6eee4f` (foundation) and `e71484badc8be425480ecc567031d440c61bf3ea` (hardening). No Git remote is configured, so web URLs are unavailable.
 
 **Verification results (end of Day 1):**
 
@@ -66,7 +66,7 @@ Genuine, dated records of AI interactions used to build this project. No entries
 - Dev database: `downgrade 0001` → `upgrade head` cycle preserved all data (2 users, 1 event) and re-created `ck_events_valid_dates`.
 - Live: registering with `"role": "organizer"` in the payload created a **customer**; OpenAPI `tokenUrl` is `/api/v1/auth/token`; Swagger form login works.
 
-**Commit:** See `git log` (to be linked once pushed to a remote).
+**Local commit:** `e71484badc8be425480ecc567031d440c61bf3ea`. No Git remote is configured, so a web URL is unavailable.
 
 ---
 
@@ -92,7 +92,7 @@ A critical runtime error was discovered immediately: `FOR UPDATE cannot be appli
 
 **Correction:** This was caught on the first test run (`test_customer_can_create_hold` failed with `psycopg2.errors.FeatureNotSupported`). The test was not modified; the service was fixed.
 
-**Related commit:** See `git log` for Day 2 commits (links appended when pushed to remote).
+**Local commits:** `b93415ba5d99984cd098e6d28de823a90f9f83c9` (booking engine) and `775c7ced736ddc9297687c9790ebbbc972396587` (concurrency/idempotency corrections). No Git remote is configured, so web URLs are unavailable.
 
 ---
 
@@ -104,7 +104,7 @@ A critical runtime error was discovered immediately: `FOR UPDATE cannot be appli
 
 **AI output / approach:**
 
-Three design decisions:
+The initial implementation used three design decisions:
 
 1. `_available_seats_locked` uses `SELECT NOW()` from the database (via `func.now()`) rather than `datetime.now(timezone.utc)` on the Python side, so the inventory query and the confirmation expiry check use the same clock source.
 
@@ -114,7 +114,7 @@ Three design decisions:
 
 **Test coverage:** `test_confirmation_at_expiry_boundary_uses_db_clock` sets `expires_at = now()` via raw SQL (`UPDATE reservations SET expires_at = now() WHERE id = :id`) and then calls confirm — expects 409. `test_simultaneous_confirm_and_expire` uses two threads to race confirmation against the expiration worker using independent DB sessions.
 
-**Corrections:** None — this logic passed on the first run.
+**Correction:** The initial database clock choice was later changed from `now()` to `clock_timestamp()` after a queued transaction exposed the stale transaction-start-time behavior. The expiry worker now also uses the event-row lock, rather than relying on a bulk update's row conflict.
 
 ---
 
@@ -214,11 +214,11 @@ The existing Day 2 test suite had tests that called booking endpoints with organ
 
 No existing test was weakened or removed.
 
-**Git commit:** See `git log` for Day 2 correction commit (link appended when pushed to remote).
+**Local commit:** `775c7ced736ddc9297687c9790ebbbc972396587`. No Git remote is configured, so a web URL is unavailable.
 
 ### Correction during test execution (correction session)
 
-A regression test initially asserted that using the same idempotency key on two different events would return 409. That was wrong: the idempotency key is scoped by `(user_id, idempotency_key, request_path)`, and `request_path` embeds the `event_id`. Two different events therefore have different `request_path` values and their idempotency records are independent — the same UUID key can be used for holds on different events without conflict. The test was corrected to assert that both requests succeed and produce independent reservations for their respective events.
+A regression test initially asserted that reusing a key on a different event would return 409, then was changed to allow independent operations. That change did not match the explicit assignment requirement; the final implementation restores the 409 behavior across events. See the final correction below.
 
 ---
 
@@ -234,13 +234,29 @@ A regression test initially asserted that using the same idempotency key on two 
 
 **Problem found:** Migration 0003 created `UNIQUE (user_id, idempotency_key)` on `reservations` — a user-global constraint.  Using the same UUID idempotency key on event A and then on event B would trigger the unique constraint on the second request, causing the service to roll back and return the event A reservation instead of creating a new one for event B.  This meant: same key on a different event → silent wrong behaviour instead of correct independent behaviour.
 
-**Root cause trace:** The idempotency_records lookup uses `request_path` (which includes event_id), so the records table was correctly scoped.  Only the reservations unique constraint was wrong.
+**Root cause trace:** The original migration's user-global uniqueness prevented a wrong-reservation replay, but the application handled that collision incorrectly. Scoping both records and reservations by event then allowed cross-event key reuse, which contradicted the assignment's global-key policy.
 
-**Fix:** Migration 0004 drops `uq_reservations_user_idempotency_key` and replaces it with `uq_reservations_user_event_idempotency_key` on `(user_id, event_id, idempotency_key)`.  The IntegrityError recovery path in `create_hold` was updated to query by `(user_id, event_id, idempotency_key)`.
+**Historical fix:** Migration 0004 changed reservation uniqueness to `(user_id, event_id, idempotency_key)`. This is retained as a secondary duplicate-hold safeguard, but is not the scope of API idempotency.
 
-**Semantic change:** Same key + same event → returns original hold (unchanged). Same key + different event → independent operation, fresh hold created for the new event (correct). Same key + same event + different seats → 409 (unchanged).
+**Historical behavior:** At this point, same key + different event created an independent hold. The final correction below supersedes that behavior.
 
-**Test updated:** `test_same_key_different_event_id_treated_as_different_operation` → renamed `test_same_key_different_event_id_is_independent_operation`, assertion changed from "returns event A hold" to "creates independent hold for event B with correct event_id and correct inventory on both events".
+**Test updated:** The earlier independent-event assertion was superseded by a regression test that requires 409 and confirms event B's inventory remains untouched.
+
+### Entry 4 — Final policy and transition-lock correction
+
+The assignment requires a user's idempotency key to conflict if reused with a
+different event or payload. Migration 0006 restores a unique
+`(idempotency_key, user_id)` constraint for idempotency records; lookups and
+race recovery are user-global, and payload hashes include `event_id`.
+Historical reservation rows are preserved when duplicate records are
+consolidated.
+
+The expiration worker now finds candidate events and locks each event row
+before conditionally transitioning still-pending, expired reservations. This
+uses the same event lock as confirmation. The concurrent regression tests now
+assert that the HTTP response agrees with the final reservation and booking
+state, and that capacity reduction versus hold creation produces only one of
+the two valid serialized outcomes.
 
 ---
 
@@ -267,4 +283,18 @@ A regression test initially asserted that using the same idempotency key on two 
 
 ### Final test execution
 
-Full suite run after all corrections: results reported in final test execution section of change report.
+Full suite run after those corrections: **150 passed**.
+
+---
+
+## 2026-12-07 — Final Day 1 / Day 2 acceptance gaps
+
+**Actual prompt:** "Buddy solve all gaps in my project so that i can get 100/100 score upto Day 2 in my Event booking System project folder"
+
+**Output:** Changed the hold TTL default from 10 minutes to 5 minutes and rejected non-positive TTL values. Availability now reads both inventory aggregates in one PostgreSQL statement snapshot. Hold and confirmation idempotency records store and replay the original response; confirmation keys are fingerprinted by operation and reservation. Test data is removed after every test.
+
+**Correction during testing:** The first availability race test filtered by the calling test thread, but `TestClient` runs the application on its own portal thread. The synchronization was changed to pause on the PostgreSQL inventory statement, allowing confirmation to commit at the exact interleaving under test.
+
+**Verification:** Full PostgreSQL suite: **157 passed**, one upstream deprecation warning. The generated ZIP contained 58 entries, with no excluded artifacts or configured secret-pattern matches.
+
+**Related local commit:** `751758639a7b3b7fc5b3c34bc6abc23d87b51500`. No Git remote is configured, so a web commit URL cannot be provided until a remote is added and the commit is pushed.

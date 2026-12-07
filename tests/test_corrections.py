@@ -16,17 +16,17 @@ Corrections covered
 8. confirm_hold for cancelled reservation → 409
 """
 import threading
-import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 
 from app.models.booking import Booking, BookingStatus
 from app.models.event import Event
 from app.models.idempotency import IdempotencyRecord
 from app.models.reservation import Reservation, ReservationStatus
+from app.models.user import User
 
 API = "/api/v1"
 
@@ -96,10 +96,13 @@ def _hold(client, auth, event_id, seats=1, idem_key=None):
     )
 
 
-def _confirm(client, auth, reservation_id):
+def _confirm(client, auth, reservation_id, idem_key=None):
+    headers = dict(auth)
+    if idem_key:
+        headers["X-Idempotency-Key"] = idem_key
     return client.post(
         f"{API}/reservations/{reservation_id}/confirm",
-        headers=auth,
+        headers=headers,
     )
 
 
@@ -120,6 +123,34 @@ def _avail(client, auth, event_id):
     return res.json()
 
 
+def _database_inventory(db_session, event_id):
+    db_session.expire_all()
+    event = db_session.get(Event, event_id)
+    db_now = db_session.scalar(select(func.clock_timestamp()))
+    held = db_session.scalar(
+        select(func.coalesce(func.sum(Reservation.seats), 0)).where(
+            Reservation.event_id == event_id,
+            Reservation.status == ReservationStatus.PENDING,
+            Reservation.expires_at > db_now,
+        )
+    )
+    booked = db_session.scalar(
+        select(func.coalesce(func.sum(Booking.seats), 0)).where(
+            Booking.event_id == event_id,
+            Booking.status == BookingStatus.CONFIRMED,
+        )
+    )
+    capacity = int(event.capacity)
+    held = int(held or 0)
+    booked = int(booked or 0)
+    return {
+        "capacity": capacity,
+        "held": held,
+        "booked": booked,
+        "available": capacity - held - booked,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Correction 1 — Idempotency check runs under the event lock
 # ---------------------------------------------------------------------------
@@ -129,10 +160,15 @@ class TestIdempotencyUnderLock:
     the race window where two concurrent requests both found no existing record
     and both attempted to create a reservation."""
 
-    def test_same_key_same_payload_returns_same_hold(self, client, make_organizer):
+    def test_same_key_same_payload_returns_same_hold(
+        self, client, make_organizer, db_session, cleanup_test_data
+    ):
         event_id, _ = _create_event(client, make_organizer, capacity=10)
-        _, auth = _customer(client)
+        cleanup_test_data["event_ids"].add(event_id)
+        email, auth = _customer(client)
+        cleanup_test_data["user_emails"].add(email)
         key = str(uuid.uuid4())
+        cleanup_test_data["idempotency_keys"].add(key)
         r1 = _hold(client, auth, event_id, seats=2, idem_key=key)
         r2 = _hold(client, auth, event_id, seats=2, idem_key=key)
         assert r1.status_code == 201
@@ -140,49 +176,185 @@ class TestIdempotencyUnderLock:
         assert r1.json()["id"] == r2.json()["id"]
         # Inventory consumed only once.
         assert _avail(client, auth, event_id)["reserved_seats"] == 2
+        assert db_session.scalar(
+            select(func.count()).select_from(Reservation).where(
+                Reservation.user_id
+                == db_session.scalar(select(User.id).where(User.email == email)),
+                Reservation.event_id == event_id,
+                Reservation.idempotency_key == key,
+            )
+        ) == 1
 
-    def test_same_key_different_event_id_is_independent_operation(
-        self, client, make_organizer
+    def test_hold_retry_replays_original_response_after_confirmation(
+        self, client, make_organizer, db_session, cleanup_test_data
     ):
-        """With migration 0004 the reservation idempotency_key is scoped to
-        (user_id, event_id, idempotency_key).  Using the same UUID key on a
-        different event is a completely independent operation: a fresh hold is
-        created for event B, consuming event B's inventory.  Each event's
-        inventory is correctly isolated.
-        """
+        event_id, _ = _create_event(client, make_organizer, capacity=5)
+        cleanup_test_data["event_ids"].add(event_id)
+        email, auth = _customer(client)
+        cleanup_test_data["user_emails"].add(email)
+        key = str(uuid.uuid4())
+
+        original = _hold(client, auth, event_id, seats=2, idem_key=key)
+        assert original.status_code == 201
+        confirmation = _confirm(client, auth, original.json()["id"])
+        assert confirmation.status_code == 201
+        db_session.execute(
+            update(Event).where(Event.id == event_id).values(is_active=False)
+        )
+        db_session.commit()
+
+        replay = _hold(client, auth, event_id, seats=2, idem_key=key)
+        assert replay.status_code == 201
+        assert replay.json() == original.json()
+        assert _database_inventory(db_session, event_id) == {
+            "capacity": 5,
+            "held": 0,
+            "booked": 2,
+            "available": 3,
+        }
+
+    def test_confirmation_idempotency_replays_and_conflicts_by_reservation(
+        self, client, make_organizer, db_session, cleanup_test_data
+    ):
+        event_id, _ = _create_event(client, make_organizer, capacity=5)
+        cleanup_test_data["event_ids"].add(event_id)
+        email, auth = _customer(client)
+        cleanup_test_data["user_emails"].add(email)
+        first_hold = _hold(client, auth, event_id, seats=1).json()
+        second_hold = _hold(client, auth, event_id, seats=1).json()
+        key = str(uuid.uuid4())
+
+        first = _confirm(client, auth, first_hold["id"], idem_key=key)
+        replay = _confirm(client, auth, first_hold["id"], idem_key=key)
+        conflicting = _confirm(client, auth, second_hold["id"], idem_key=key)
+
+        assert first.status_code == replay.status_code == 201
+        assert replay.json() == first.json()
+        assert conflicting.status_code == 409
+        assert db_session.scalar(
+            select(func.count()).select_from(Booking).where(
+                Booking.event_id == event_id
+            )
+        ) == 1
+        assert _database_inventory(db_session, event_id) == {
+            "capacity": 5,
+            "held": 1,
+            "booked": 1,
+            "available": 3,
+        }
+
+    def test_same_key_different_event_id_returns_409(
+        self, client, make_organizer, db_session, cleanup_test_data
+    ):
+        """A user's idempotency key cannot be reused for another event."""
         event_id_a, _ = _create_event(client, make_organizer, capacity=10)
         event_id_b, _ = _create_event(client, make_organizer, capacity=10)
-        _, auth = _customer(client)
+        cleanup_test_data["event_ids"].update((event_id_a, event_id_b))
+        email, auth = _customer(client)
+        cleanup_test_data["user_emails"].add(email)
         key = str(uuid.uuid4())
+        cleanup_test_data["idempotency_keys"].add(key)
         r1 = _hold(client, auth, event_id_a, seats=1, idem_key=key)
         r2 = _hold(client, auth, event_id_b, seats=1, idem_key=key)
         assert r1.status_code == 201
-        assert r2.status_code == 201
-        # Different reservations for different events.
-        assert r1.json()["id"] != r2.json()["id"]
-        assert r1.json()["event_id"] == event_id_a
-        assert r2.json()["event_id"] == event_id_b
-        # Each event's inventory consumed independently.
+        assert r2.status_code == 409
+        assert "idempotency" in r2.json()["error"]["message"].lower()
         assert _avail(client, auth, event_id_a)["reserved_seats"] == 1
-        assert _avail(client, auth, event_id_b)["reserved_seats"] == 1
+        assert _avail(client, auth, event_id_b)["reserved_seats"] == 0
+        user_id = db_session.scalar(select(User.id).where(User.email == email))
+        assert db_session.scalar(
+            select(func.count()).select_from(Reservation).where(
+                Reservation.user_id == user_id,
+                Reservation.idempotency_key == key,
+            )
+        ) == 1
+
+    def test_concurrent_same_key_different_events_conflicts(
+        self, client, make_organizer, db_session, cleanup_test_data
+    ):
+        event_id_a, _ = _create_event(client, make_organizer, capacity=5)
+        event_id_b, _ = _create_event(client, make_organizer, capacity=5)
+        cleanup_test_data["event_ids"].update((event_id_a, event_id_b))
+        email, auth = _customer(client)
+        cleanup_test_data["user_emails"].add(email)
+        key = str(uuid.uuid4())
+        cleanup_test_data["idempotency_keys"].add(key)
+        barrier = threading.Barrier(2)
+        responses = {}
+        errors = []
+
+        def _create(event_id):
+            try:
+                barrier.wait()
+                responses[event_id] = _hold(
+                    client, auth, event_id, seats=1, idem_key=key
+                )
+            except Exception as exc:
+                errors.append(repr(exc))
+
+        threads = [
+            threading.Thread(target=_create, args=(event_id_a,)),
+            threading.Thread(target=_create, args=(event_id_b,)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+
+        assert all(not thread.is_alive() for thread in threads)
+        assert not errors, f"Thread errors: {errors}"
+        assert sorted(response.status_code for response in responses.values()) == [
+            201,
+            409,
+        ]
+        user_id = db_session.scalar(select(User.id).where(User.email == email))
+        assert db_session.scalar(
+            select(func.count()).select_from(Reservation).where(
+                Reservation.user_id == user_id,
+                Reservation.idempotency_key == key,
+            )
+        ) == 1
+        assert db_session.scalar(
+            select(func.count()).select_from(IdempotencyRecord).where(
+                IdempotencyRecord.user_id == user_id,
+                IdempotencyRecord.idempotency_key == key,
+            )
+        ) == 1
+        assert sum(
+            _avail(client, auth, event_id)["reserved_seats"]
+            for event_id in (event_id_a, event_id_b)
+        ) == 1
 
     def test_same_key_same_event_different_seats_returns_409(
-        self, client, make_organizer
+        self, client, make_organizer, db_session, cleanup_test_data
     ):
         """Same key, same event, but different seat count → 409 conflict."""
         event_id, _ = _create_event(client, make_organizer, capacity=10)
-        _, auth = _customer(client)
+        cleanup_test_data["event_ids"].add(event_id)
+        email, auth = _customer(client)
+        cleanup_test_data["user_emails"].add(email)
         key = str(uuid.uuid4())
-        _hold(client, auth, event_id, seats=2, idem_key=key)
+        cleanup_test_data["idempotency_keys"].add(key)
+        original = _hold(client, auth, event_id, seats=2, idem_key=key)
         res = _hold(client, auth, event_id, seats=3, idem_key=key)
+        assert original.status_code == 201
         assert res.status_code == 409
         assert "idempotency" in res.json()["error"]["message"].lower()
+        user_id = db_session.scalar(select(User.id).where(User.email == email))
+        assert db_session.scalar(
+            select(func.count()).select_from(Reservation).where(
+                Reservation.user_id == user_id,
+                Reservation.idempotency_key == key,
+            )
+        ) == 1
 
     def test_no_idempotency_key_creates_independent_holds(
-        self, client, make_organizer
+        self, client, make_organizer, cleanup_test_data
     ):
         event_id, _ = _create_event(client, make_organizer, capacity=10)
-        _, auth = _customer(client)
+        cleanup_test_data["event_ids"].add(event_id)
+        email, auth = _customer(client)
+        cleanup_test_data["user_emails"].add(email)
         r1 = _hold(client, auth, event_id, seats=1)
         r2 = _hold(client, auth, event_id, seats=1)
         assert r1.status_code == 201
@@ -190,39 +362,135 @@ class TestIdempotencyUnderLock:
         assert r1.json()["id"] != r2.json()["id"]
 
     def test_concurrent_duplicate_hold_requests_safe(
-        self, client, make_organizer
+        self, client, make_organizer, db_session, cleanup_test_data
     ):
         """Two threads send the same idempotency key simultaneously.
         Exactly one reservation must be created."""
         event_id, _ = _create_event(client, make_organizer, capacity=10)
+        cleanup_test_data["event_ids"].add(event_id)
         email = _register(client)
+        cleanup_test_data["user_emails"].add(email)
         token = _login(client, email)
         key = str(uuid.uuid4())
+        cleanup_test_data["idempotency_keys"].add(key)
         results = []
         barrier = threading.Barrier(2)
+        errors = []
 
         def _do():
-            barrier.wait()
-            r = _hold(client, _auth(token), event_id, seats=2, idem_key=key)
-            results.append(r.status_code)
+            try:
+                barrier.wait(timeout=10)
+                r = _hold(client, _auth(token), event_id, seats=2, idem_key=key)
+                results.append((r.status_code, r.json().get("id")))
+            except Exception as exc:
+                errors.append(repr(exc))
 
         t1 = threading.Thread(target=_do)
         t2 = threading.Thread(target=_do)
         t1.start(); t2.start()
-        t1.join(); t2.join()
+        t1.join(timeout=10); t2.join(timeout=10)
 
-        assert all(s in (200, 201) for s in results), results
-        # Inventory consumed exactly once.
-        assert _avail(client, _auth(token), event_id)["reserved_seats"] == 2
+        assert not t1.is_alive() and not t2.is_alive()
+        assert not errors, f"Thread errors: {errors}"
+        assert sorted(status for status, _ in results) == [201, 201]
+        assert len({reservation_id for _, reservation_id in results}) == 1
+        user_id = db_session.scalar(select(User.id).where(User.email == email))
+        assert db_session.scalar(
+            select(func.count()).select_from(Reservation).where(
+                Reservation.user_id == user_id,
+                Reservation.event_id == event_id,
+                Reservation.idempotency_key == key,
+            )
+        ) == 1
+        assert db_session.scalar(
+            select(func.count()).select_from(IdempotencyRecord).where(
+                IdempotencyRecord.user_id == user_id,
+                IdempotencyRecord.idempotency_key == key,
+            )
+        ) == 1
+        assert _database_inventory(db_session, event_id) == {
+            "capacity": 10,
+            "held": 2,
+            "booked": 0,
+            "available": 8,
+        }
+
+    def test_concurrent_same_key_different_seat_counts_conflict(
+        self, client, make_organizer, db_session, cleanup_test_data
+    ):
+        """Only one payload wins when seat counts race with the same key."""
+        event_id, _ = _create_event(client, make_organizer, capacity=10)
+        cleanup_test_data["event_ids"].add(event_id)
+        email, auth = _customer(client)
+        cleanup_test_data["user_emails"].add(email)
+        key = str(uuid.uuid4())
+        cleanup_test_data["idempotency_keys"].add(key)
+        barrier = threading.Barrier(2)
+        responses = []
+        errors = []
+
+        def _create(seats):
+            try:
+                barrier.wait(timeout=10)
+                response = _hold(client, auth, event_id, seats=seats, idem_key=key)
+                responses.append((seats, response.status_code))
+            except Exception as exc:
+                errors.append(repr(exc))
+
+        threads = [
+            threading.Thread(target=_create, args=(2,)),
+            threading.Thread(target=_create, args=(3,)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+
+        assert all(not thread.is_alive() for thread in threads)
+        assert not errors, f"Thread errors: {errors}"
+        assert sorted(status for _, status in responses) == [201, 409]
+        winning_seats = next(seats for seats, status in responses if status == 201)
+        user_id = db_session.scalar(select(User.id).where(User.email == email))
+        reservation = db_session.scalar(
+            select(Reservation).where(
+                Reservation.user_id == user_id,
+                Reservation.event_id == event_id,
+                Reservation.idempotency_key == key,
+            )
+        )
+        assert reservation is not None
+        assert reservation.seats == winning_seats
+        assert db_session.scalar(
+            select(func.count()).select_from(Reservation).where(
+                Reservation.user_id == user_id,
+                Reservation.event_id == event_id,
+                Reservation.idempotency_key == key,
+            )
+        ) == 1
+        assert db_session.scalar(
+            select(func.count()).select_from(IdempotencyRecord).where(
+                IdempotencyRecord.user_id == user_id,
+                IdempotencyRecord.idempotency_key == key,
+            )
+        ) == 1
+        assert _database_inventory(db_session, event_id) == {
+            "capacity": 10,
+            "held": winning_seats,
+            "booked": 0,
+            "available": 10 - winning_seats,
+        }
 
     def test_failed_hold_leaves_no_idempotency_record(
-        self, client, make_organizer, db_session
+        self, client, make_organizer, db_session, cleanup_test_data
     ):
         """When hold creation fails (insufficient capacity), no
         IdempotencyRecord is created."""
         event_id, _ = _create_event(client, make_organizer, capacity=1)
-        _, auth = _customer(client)
+        cleanup_test_data["event_ids"].add(event_id)
+        email, auth = _customer(client)
+        cleanup_test_data["user_emails"].add(email)
         key = str(uuid.uuid4())
+        cleanup_test_data["idempotency_keys"].add(key)
         res = _hold(client, auth, event_id, seats=5, idem_key=key)
         assert res.status_code == 409
         record = db_session.scalar(
@@ -278,7 +546,6 @@ class TestClockTimestamp:
         _, auth = _customer(client)
         hold = _hold(client, auth, event_id).json()
         self._set_expires_at_to_now(db_session, hold["id"])
-        time.sleep(0.05)  # ensure clock moves past the boundary
         res = _confirm(client, auth, hold["id"])
         assert res.status_code == 409
 
@@ -391,26 +658,130 @@ class TestUpdateEventLocking:
         assert res.status_code == 422
 
     def test_capacity_reduction_concurrent_with_create_hold(
-        self, client, make_organizer
+        self, client, make_organizer, db_session, cleanup_test_data
     ):
-        """While an organizer is reducing capacity, a concurrent create_hold
-        for a customer should still follow the event-lock ordering."""
+        """Capacity reduction and a large hold must serialize on the event.
+
+        If the hold wins, reducing capacity below it fails. If the capacity
+        reduction wins, the now-oversized hold fails.
+        """
         event_id, o_headers = _create_event(client, make_organizer, capacity=5)
-        _, c_auth = _customer(client)
+        cleanup_test_data["event_ids"].add(event_id)
+        email, c_auth = _customer(client)
+        cleanup_test_data["user_emails"].add(email)
+        barrier = threading.Barrier(2)
+        outcomes = {}
+        errors = []
 
-        # Create 3 holds so capacity is effectively 2 remaining.
-        for _ in range(3):
-            _, a = _customer(client)
-            _hold(client, a, event_id, seats=1)
+        def _create_hold():
+            try:
+                barrier.wait()
+                outcomes["hold"] = _hold(
+                    client, c_auth, event_id, seats=4
+                ).status_code
+            except Exception as exc:
+                errors.append(repr(exc))
 
-        # Attempting to reduce to 2 (exactly at current holds) should be
-        # allowed since it's equal to the current reserved count (3), wait —
-        # actually 3 pending holds means capacity must stay >= 3.
-        res = self._patch_capacity(client, o_headers, event_id, 2)
-        assert res.status_code == 422  # 2 < 3 pending seats
+        def _reduce_capacity():
+            try:
+                barrier.wait()
+                outcomes["capacity"] = self._patch_capacity(
+                    client, o_headers, event_id, 3
+                ).status_code
+            except Exception as exc:
+                errors.append(repr(exc))
 
-        res = self._patch_capacity(client, o_headers, event_id, 3)
-        assert res.status_code == 200
+        hold_thread = threading.Thread(target=_create_hold)
+        capacity_thread = threading.Thread(target=_reduce_capacity)
+        hold_thread.start()
+        capacity_thread.start()
+        hold_thread.join(timeout=10)
+        capacity_thread.join(timeout=10)
+
+        assert not hold_thread.is_alive() and not capacity_thread.is_alive()
+        assert not errors, f"Thread errors: {errors}"
+        assert outcomes in (
+            {"hold": 201, "capacity": 422},
+            {"hold": 409, "capacity": 200},
+        )
+
+        inventory = _database_inventory(db_session, event_id)
+        if outcomes == {"hold": 201, "capacity": 422}:
+            assert inventory == {
+                "capacity": 5,
+                "held": 4,
+                "booked": 0,
+                "available": 1,
+            }
+        else:
+            assert outcomes == {"hold": 409, "capacity": 200}
+            assert inventory == {
+                "capacity": 3,
+                "held": 0,
+                "booked": 0,
+                "available": 3,
+            }
+
+    @pytest.mark.parametrize("first_operation", ["hold", "capacity"])
+    def test_capacity_and_hold_each_serial_order(
+        self, client, make_organizer, db_session, cleanup_test_data, first_operation
+    ):
+        """Exercise both lock acquisition orders without timing-based sleeps."""
+        event_id, o_headers = _create_event(client, make_organizer, capacity=5)
+        cleanup_test_data["event_ids"].add(event_id)
+        email, auth = _customer(client)
+        cleanup_test_data["user_emails"].add(email)
+        ready = threading.Barrier(2)
+        second_operation_may_run = threading.Event()
+        outcomes = {}
+        errors = []
+
+        def _perform(operation):
+            try:
+                ready.wait(timeout=10)
+                if operation != first_operation:
+                    assert second_operation_may_run.wait(timeout=10)
+                if operation == "hold":
+                    response = _hold(client, auth, event_id, seats=4)
+                else:
+                    response = self._patch_capacity(
+                        client, o_headers, event_id, 3
+                    )
+                outcomes[operation] = response.status_code
+                if operation == first_operation:
+                    second_operation_may_run.set()
+            except Exception as exc:
+                errors.append(repr(exc))
+                second_operation_may_run.set()
+
+        threads = [
+            threading.Thread(target=_perform, args=("hold",)),
+            threading.Thread(target=_perform, args=("capacity",)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+
+        assert all(not thread.is_alive() for thread in threads)
+        assert not errors, f"Thread errors: {errors}"
+        if first_operation == "hold":
+            assert outcomes == {"hold": 201, "capacity": 422}
+            expected_inventory = {
+                "capacity": 5,
+                "held": 4,
+                "booked": 0,
+                "available": 1,
+            }
+        else:
+            assert outcomes == {"capacity": 200, "hold": 409}
+            expected_inventory = {
+                "capacity": 3,
+                "held": 0,
+                "booked": 0,
+                "available": 3,
+            }
+        assert _database_inventory(db_session, event_id) == expected_inventory
 
 
 # ---------------------------------------------------------------------------
@@ -810,6 +1181,77 @@ class TestEventIdMismatch:
 class TestInventoryInvariant:
     """The availability formula must hold: capacity = pending + booked + available."""
 
+    def test_availability_uses_one_snapshot_during_confirmation(
+        self, client, make_organizer, db_session
+    ):
+        """A confirmation between inventory aggregates must not double-count seats."""
+        from sqlalchemy import event as sqlalchemy_event
+
+        from app.db.session import engine as app_engine
+
+        event_id, _ = _create_event(client, make_organizer, capacity=5)
+        _, auth = _customer(client)
+        hold = _hold(client, auth, event_id, seats=2).json()
+        query_executed = threading.Event()
+        allow_reader_to_finish = threading.Event()
+        responses = []
+        errors = []
+
+        def _pause_after_inventory_query(
+            _connection, _cursor, statement, _parameters, _context, _executemany
+        ):
+            sql = statement.lower()
+            if "sum" in sql and "reservations" in sql:
+                query_executed.set()
+                if not allow_reader_to_finish.wait(timeout=10):
+                    errors.append("Timed out waiting to release availability query.")
+
+        def _read_availability():
+            try:
+                response = client.get(
+                    f"{API}/events/{event_id}/availability", headers=auth
+                )
+                responses.append((response.status_code, response.json()))
+            except Exception as exc:
+                errors.append(repr(exc))
+
+        sqlalchemy_event.listen(
+            app_engine, "after_cursor_execute", _pause_after_inventory_query
+        )
+        reader = threading.Thread(target=_read_availability)
+        reader.start()
+        try:
+            assert query_executed.wait(timeout=10), "Inventory query did not execute."
+            confirmation = _confirm(client, auth, hold["id"])
+            assert confirmation.status_code == 201
+        finally:
+            allow_reader_to_finish.set()
+            reader.join(timeout=10)
+            sqlalchemy_event.remove(
+                app_engine, "after_cursor_execute", _pause_after_inventory_query
+            )
+
+        assert not reader.is_alive()
+        assert not errors, f"Reader errors: {errors}"
+        assert len(responses) == 1
+        assert responses[0] == (
+            200,
+            {
+                "event_id": event_id,
+                "capacity": 5,
+                "reserved_seats": 2,
+                "booked_seats": 0,
+                "available_seats": 3,
+                "is_sold_out": False,
+            },
+        )
+        assert _database_inventory(db_session, event_id) == {
+            "capacity": 5,
+            "held": 0,
+            "booked": 2,
+            "available": 3,
+        }
+
     def test_invariant_holds_after_full_lifecycle(self, client, make_organizer):
         event_id, _ = _create_event(client, make_organizer, capacity=10)
         _, a1 = _customer(client)
@@ -879,35 +1321,33 @@ class TestExpirationConfirmationRace:
         db_session.commit()
 
     def test_simultaneous_confirm_and_expire_race(
-        self, client, make_organizer, db_session
+        self, client, make_organizer, db_session, cleanup_test_data
     ):
-        """confirm_hold and expire_holds race on the same reservation.
-        Only one must succeed; the reservation must end in exactly one
-        terminal state; inventory must remain consistent.
+        """A simultaneous confirmation cannot defeat an expired hold.
+        The response must agree with the committed reservation and booking
+        state, regardless of which transaction acquires the event lock first.
 
         Uses two independent sessions with a Barrier to maximise overlap.
         """
         from app.services.booking_service import expire_holds
 
         event_id, _ = _create_event(client, make_organizer, capacity=5)
-        email = _register(client)
-        token = _login(client, email)
-        auth = _auth(token)
+        cleanup_test_data["event_ids"].add(event_id)
+        email, auth = _customer(client)
+        cleanup_test_data["user_emails"].add(email)
         hold = _hold(client, auth, event_id, seats=2).json()
-        # Set expiry 500 ms from now so both operations are racing the boundary.
-        self._force_expires_at(db_session, hold["id"], seconds_from_now=0.5)
+        # Both operations start together after the hold is definitely expired.
+        self._force_expires_at(db_session, hold["id"], seconds_from_now=-0.1)
 
-        confirm_status = []
-        expire_count = []
+        confirm_responses = []
         barrier = threading.Barrier(2)
         errors = []
 
         def _do_confirm():
             try:
                 barrier.wait()
-                time.sleep(0.3)          # arrive ~300 ms after expiry set
                 r = _confirm(client, auth, hold["id"])
-                confirm_status.append(r.status_code)
+                confirm_responses.append((r.status_code, r.json()))
             except Exception as e:
                 errors.append(repr(e))
 
@@ -915,9 +1355,7 @@ class TestExpirationConfirmationRace:
             worker_db = self._make_session()
             try:
                 barrier.wait()
-                time.sleep(0.6)          # arrive just after expiry boundary
-                n = expire_holds(worker_db)
-                expire_count.append(n)
+                expire_holds(worker_db)
             except Exception as e:
                 errors.append(repr(e))
             finally:
@@ -928,151 +1366,170 @@ class TestExpirationConfirmationRace:
         t1.start(); t2.start()
         t1.join(timeout=10); t2.join(timeout=10)
 
+        assert not t1.is_alive() and not t2.is_alive()
         assert not errors, f"Thread errors: {errors}"
+        assert len(confirm_responses) == 1
+        assert confirm_responses[0][0] == 409, confirm_responses
+        assert "expired" in confirm_responses[0][1]["error"]["message"].lower()
 
-        # Reservation must be in exactly one terminal state.
         db_session.expire_all()
         reservation = db_session.get(Reservation, hold["id"])
-        assert reservation.status in (
-            ReservationStatus.CONFIRMED, ReservationStatus.EXPIRED
-        ), f"Unexpected status: {reservation.status}"
-
-        # Inventory invariant: reserved + booked + available == capacity.
-        avail = _avail(client, auth, event_id)
-        total = avail["reserved_seats"] + avail["booked_seats"] + avail["available_seats"]
-        assert total == 5, f"Invariant broken: {avail}"
+        assert reservation.status == ReservationStatus.EXPIRED
+        assert db_session.scalar(
+            select(func.count()).select_from(Booking).where(
+                Booking.reservation_id == hold["id"]
+            )
+        ) == 0
+        inventory = _database_inventory(db_session, event_id)
+        assert inventory == {
+            "capacity": 5,
+            "held": 0,
+            "booked": 0,
+            "available": 5,
+        }
 
     def test_expire_holds_does_not_affect_confirmed_reservations(
-        self, client, make_organizer, db_session
+        self, client, make_organizer, db_session, cleanup_test_data
     ):
-        """expire_holds must skip CONFIRMED reservations even if their
-        expires_at is in the past (confirmed before expiry worker ran)."""
+        """A confirmed reservation remains confirmed after a later expiration run."""
         from app.services.booking_service import expire_holds
 
         event_id, _ = _create_event(client, make_organizer, capacity=5)
-        _, auth = _customer(client)
+        cleanup_test_data["event_ids"].add(event_id)
+        email, auth = _customer(client)
+        cleanup_test_data["user_emails"].add(email)
         hold = _hold(client, auth, event_id, seats=1).json()
-        _confirm(client, auth, hold["id"])
+        confirmed = _confirm(client, auth, hold["id"])
+        assert confirmed.status_code == 201
 
-        # Force expires_at to the past so the worker would normally match it.
         self._force_expires_at(db_session, hold["id"], seconds_from_now=-1)
-
         worker_db = self._make_session()
         try:
-            expired = expire_holds(worker_db)
+            expire_holds(worker_db)
         finally:
             worker_db.close()
 
         db_session.expire_all()
         reservation = db_session.get(Reservation, hold["id"])
         assert reservation.status == ReservationStatus.CONFIRMED
-        # Booking is still confirmed; inventory unchanged.
-        avail = _avail(client, auth, event_id)
-        assert avail["booked_seats"] == 1
+        assert db_session.scalar(
+            select(func.count()).select_from(Booking).where(
+                Booking.reservation_id == hold["id"]
+            )
+        ) == 1
+        assert _database_inventory(db_session, event_id) == {
+            "capacity": 5,
+            "held": 0,
+            "booked": 1,
+            "available": 4,
+        }
 
     def test_multiple_independent_expire_workers_idempotent(
-        self, client, make_organizer, db_session
+        self, client, make_organizer, db_session, cleanup_test_data
     ):
-        """Two concurrent expiration workers running over the same expired
-        holds must not double-count or corrupt state.  The bulk UPDATE is
-        atomic and idempotent — both workers will find only PENDING rows and
-        at most one of them will update each row."""
+        """Two independent workers expire each test hold exactly once."""
         from app.services.booking_service import expire_holds
 
         event_id, _ = _create_event(client, make_organizer, capacity=10)
-        _, auth = _customer(client)
-
+        cleanup_test_data["event_ids"].add(event_id)
         hold_ids = []
         for _ in range(3):
-            _, a = _customer(client)
-            h = _hold(client, a, event_id, seats=1).json()
-            hold_ids.append(h["id"])
+            email, auth = _customer(client)
+            cleanup_test_data["user_emails"].add(email)
+            hold = _hold(client, auth, event_id, seats=1).json()
+            hold_ids.append(hold["id"])
 
-        # Force all three holds to expired.
-        for rid in hold_ids:
-            self._force_expires_at(db_session, rid, seconds_from_now=-1)
+        for reservation_id in hold_ids:
+            self._force_expires_at(db_session, reservation_id, seconds_from_now=-1)
 
-        counts = []
         barrier = threading.Barrier(2)
+        errors = []
 
         def _worker():
-            wdb = self._make_session()
+            worker_db = self._make_session()
             try:
-                barrier.wait()
-                n = expire_holds(wdb)
-                counts.append(n)
+                barrier.wait(timeout=10)
+                expire_holds(worker_db)
+            except Exception as exc:
+                errors.append(repr(exc))
             finally:
-                wdb.close()
+                worker_db.close()
 
-        t1 = threading.Thread(target=_worker)
-        t2 = threading.Thread(target=_worker)
-        t1.start(); t2.start()
-        t1.join(timeout=10); t2.join(timeout=10)
+        workers = [threading.Thread(target=_worker) for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=10)
 
-        # Total rows expired across both workers must equal 3 (each row updated once).
-        assert sum(counts) == 3, f"Expected 3 total expirations, got {counts}"
-
+        assert all(not worker.is_alive() for worker in workers)
+        assert not errors, f"Worker errors: {errors}"
         db_session.expire_all()
-        for rid in hold_ids:
-            r = db_session.get(Reservation, rid)
-            assert r.status == ReservationStatus.EXPIRED
-
-        # All seats freed.
-        avail = _avail(client, auth, event_id)
-        assert avail["available_seats"] == 10
+        for reservation_id in hold_ids:
+            reservation = db_session.get(Reservation, reservation_id)
+            assert reservation.status == ReservationStatus.EXPIRED
+            assert db_session.scalar(
+                select(func.count()).select_from(Booking).where(
+                    Booking.reservation_id == reservation_id
+                )
+            ) == 0
+        assert _database_inventory(db_session, event_id) == {
+            "capacity": 10,
+            "held": 0,
+            "booked": 0,
+            "available": 10,
+        }
 
     def test_confirm_before_expiry_wins_over_delayed_worker(
-        self, client, make_organizer, db_session
+        self, client, make_organizer, db_session, cleanup_test_data
     ):
-        """When confirm_hold succeeds just before expiry, a later call to
-        expire_holds must NOT overwrite the CONFIRMED status."""
+        """A later worker cannot expire a reservation already confirmed."""
         from app.services.booking_service import expire_holds
 
         event_id, _ = _create_event(client, make_organizer, capacity=5)
-        _, auth = _customer(client)
+        cleanup_test_data["event_ids"].add(event_id)
+        email, auth = _customer(client)
+        cleanup_test_data["user_emails"].add(email)
         hold = _hold(client, auth, event_id, seats=1).json()
 
-        # Confirm the hold (should succeed — still PENDING).
-        res = _confirm(client, auth, hold["id"])
-        assert res.status_code == 201
-
-        # Now force expires_at to the past (simulating a delayed worker arriving late).
+        response = _confirm(client, auth, hold["id"])
+        assert response.status_code == 201
         self._force_expires_at(db_session, hold["id"], seconds_from_now=-1)
-
         worker_db = self._make_session()
         try:
-            expired = expire_holds(worker_db)
+            expire_holds(worker_db)
         finally:
             worker_db.close()
 
         db_session.expire_all()
         reservation = db_session.get(Reservation, hold["id"])
-        # expire_holds only touches PENDING rows; this one is CONFIRMED.
         assert reservation.status == ReservationStatus.CONFIRMED
-        assert expired == 0  # no rows should have been expired
+        assert db_session.scalar(
+            select(func.count()).select_from(Booking).where(
+                Booking.reservation_id == hold["id"]
+            )
+        ) == 1
+        assert _database_inventory(db_session, event_id) == {
+            "capacity": 5,
+            "held": 0,
+            "booked": 1,
+            "available": 4,
+        }
 
     def test_no_inventory_double_release_after_race(
-        self, client, make_organizer, db_session
+        self, client, make_organizer, db_session, cleanup_test_data
     ):
-        """After a confirm-vs-expire race the inventory must reflect exactly
-        one outcome and must never go above capacity."""
+        """Expired holds are released once and do not produce bookings."""
         from app.services.booking_service import expire_holds
 
         event_id, _ = _create_event(client, make_organizer, capacity=3)
-        email = _register(client)
-        token = _login(client, email)
-        auth = _auth(token)
-
-        # Fill event completely with holds from 3 different customers.
-        customer_holds = []
+        cleanup_test_data["event_ids"].add(event_id)
+        hold_ids = []
         for _ in range(3):
-            _, a = _customer(client)
-            h = _hold(client, a, event_id, seats=1).json()
-            customer_holds.append((a, h["id"]))
-
-        # Expire all of them.
-        for _, rid in customer_holds:
-            self._force_expires_at(db_session, rid, seconds_from_now=-1)
+            email, auth = _customer(client)
+            cleanup_test_data["user_emails"].add(email)
+            hold = _hold(client, auth, event_id, seats=1).json()
+            hold_ids.append(hold["id"])
+            self._force_expires_at(db_session, hold["id"], seconds_from_now=-1)
 
         worker_db = self._make_session()
         try:
@@ -1080,11 +1537,21 @@ class TestExpirationConfirmationRace:
         finally:
             worker_db.close()
 
-        avail = _avail(client, auth, event_id)
-        # All inventory must be freed; total must still be capacity.
-        assert avail["available_seats"] == 3
-        assert avail["reserved_seats"] == 0
-        assert avail["booked_seats"] == 0
+        db_session.expire_all()
+        for reservation_id in hold_ids:
+            reservation = db_session.get(Reservation, reservation_id)
+            assert reservation.status == ReservationStatus.EXPIRED
+            assert db_session.scalar(
+                select(func.count()).select_from(Booking).where(
+                    Booking.reservation_id == reservation_id
+                )
+            ) == 0
+        assert _database_inventory(db_session, event_id) == {
+            "capacity": 3,
+            "held": 0,
+            "booked": 0,
+            "available": 3,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -1102,38 +1569,38 @@ class TestConcurrentCapacityUpdate:
         return factory()
 
     def test_concurrent_hold_and_capacity_reduction_serialized(
-        self, client, make_organizer
+        self, client, make_organizer, db_session, cleanup_test_data
     ):
-        """A capacity reduction and simultaneous hold-creation race.
-        The event-row lock serialises them: exactly one wins.
-        The invariant (reserved + booked + available == capacity) must hold
-        regardless of which operation acquires the lock first."""
+        """A simultaneous hold and reduction respects confirmed inventory."""
         event_id, o_headers = _create_event(client, make_organizer, capacity=5)
-        _, c_auth = _customer(client)
+        cleanup_test_data["event_ids"].add(event_id)
+        confirmed_email, confirmed_auth = _customer(client)
+        cleanup_test_data["user_emails"].add(confirmed_email)
+        existing_hold = _hold(client, confirmed_auth, event_id, seats=2).json()
+        confirmed = _confirm(client, confirmed_auth, existing_hold["id"])
+        assert confirmed.status_code == 201
+        racing_email, racing_auth = _customer(client)
+        cleanup_test_data["user_emails"].add(racing_email)
 
-        patch_status = []
-        hold_status = []
+        outcomes = {}
         barrier = threading.Barrier(2)
         errors = []
 
         def _do_patch():
             try:
-                barrier.wait()
-                # Try to reduce capacity to 4 (requires event lock).
-                r = client.patch(
-                    f"{API}/events/{event_id}",
-                    json={"capacity": 4},
-                    headers=o_headers,
+                barrier.wait(timeout=10)
+                response = client.patch(
+                    f"{API}/events/{event_id}", json={"capacity": 3}, headers=o_headers
                 )
-                patch_status.append(r.status_code)
+                outcomes["capacity"] = response.status_code
             except Exception as e:
                 errors.append(repr(e))
 
         def _do_hold():
             try:
-                barrier.wait()
-                r = _hold(client, c_auth, event_id, seats=1)
-                hold_status.append(r.status_code)
+                barrier.wait(timeout=10)
+                response = _hold(client, racing_auth, event_id, seats=3)
+                outcomes["hold"] = response.status_code
             except Exception as e:
                 errors.append(repr(e))
 
@@ -1142,15 +1609,27 @@ class TestConcurrentCapacityUpdate:
         t1.start(); t2.start()
         t1.join(timeout=10); t2.join(timeout=10)
 
+        assert not t1.is_alive() and not t2.is_alive()
         assert not errors, f"Thread errors: {errors}"
-
-        # Inventory invariant: reserved + booked + available == current capacity.
-        avail = _avail(client, c_auth, event_id)
-        # Determine actual capacity from event endpoint.
-        event_res = client.get(f"{API}/events/{event_id}")
-        cap = event_res.json()["capacity"]
-        total = avail["reserved_seats"] + avail["booked_seats"] + avail["available_seats"]
-        assert total == cap, f"Invariant broken: {avail}, capacity={cap}"
+        assert outcomes in (
+            {"capacity": 422, "hold": 201},
+            {"capacity": 200, "hold": 409},
+        )
+        inventory = _database_inventory(db_session, event_id)
+        if outcomes["hold"] == 201:
+            assert inventory == {
+                "capacity": 5,
+                "held": 3,
+                "booked": 2,
+                "available": 0,
+            }
+        else:
+            assert inventory == {
+                "capacity": 3,
+                "held": 0,
+                "booked": 2,
+                "available": 1,
+            }
 
     def test_capacity_reduction_blocked_while_hold_exists(
         self, client, make_organizer

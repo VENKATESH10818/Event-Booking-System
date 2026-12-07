@@ -19,13 +19,12 @@ Sections
 """
 
 import threading
-import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
 import psycopg2
 import pytest
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 
 from app.models.booking import Booking, BookingStatus
 from app.models.event import Event
@@ -610,69 +609,93 @@ class TestExpiration:
             {"id": hold["id"]},
         )
         db_session.commit()
-        # Give the DB timestamp a moment to settle.
-        time.sleep(0.05)
         res = _confirm(client, h, hold["id"])
         assert res.status_code == 409
 
     def test_simultaneous_confirm_and_expire(
-        self, client, make_organizer, db_session
+        self, client, make_organizer, db_session, cleanup_test_data
     ):
-        """Race between confirm_hold and expire_holds must not create an
-        inconsistent state.  Exactly one operation must win."""
+        """Concurrent expiration and confirmation return one consistent result."""
         from tests.conftest import TEST_ENGINE
         from sqlalchemy.orm import sessionmaker
 
         event_id, _ = _create_event(client, make_organizer, capacity=5)
+        cleanup_test_data["event_ids"].add(event_id)
         email = _register(client)
+        cleanup_test_data["user_emails"].add(email)
         token = _get_token(client, email)
-        hold = _hold(client, _auth(token), event_id).json()
+        auth = _auth(token)
+        hold = _hold(client, auth, event_id).json()
 
-        # Set expiry 1 s in the future — both threads race to the boundary.
         db_session.execute(
-            update(Reservation)
-            .where(Reservation.id == hold["id"])
-            .values(expires_at=datetime.now(timezone.utc) + timedelta(seconds=1))
+            text(
+                "UPDATE reservations "
+                "SET expires_at = clock_timestamp() - interval '1 second' "
+                "WHERE id = :id"
+            ),
+            {"id": hold["id"]},
         )
         db_session.commit()
 
         confirm_result = []
-        expire_result = []
+        errors = []
+        barrier = threading.Barrier(2)
 
         def _do_confirm():
-            time.sleep(0.5)  # give expire thread a head-start
-            r = _confirm(client, _auth(token), hold["id"])
-            confirm_result.append(r.status_code)
+            try:
+                barrier.wait(timeout=10)
+                response = _confirm(client, auth, hold["id"])
+                confirm_result.append((response.status_code, response.json()))
+            except Exception as exc:
+                errors.append(repr(exc))
 
         def _do_expire():
-            # Independent DB session for the worker.
             factory = sessionmaker(bind=TEST_ENGINE, autocommit=False, autoflush=False)
             worker_db = factory()
             try:
-                # Wait until past the expiry boundary.
-                time.sleep(1.1)
-                n = expire_holds(worker_db)
-                expire_result.append(n)
+                barrier.wait(timeout=10)
+                expire_holds(worker_db)
+            except Exception as exc:
+                errors.append(repr(exc))
             finally:
                 worker_db.close()
 
         t1 = threading.Thread(target=_do_confirm)
         t2 = threading.Thread(target=_do_expire)
         t1.start(); t2.start()
-        t1.join(); t2.join()
+        t1.join(timeout=10); t2.join(timeout=10)
 
-        # At most one of the operations should fully succeed; the reservation
-        # must end up in exactly one terminal state.
+        assert not t1.is_alive() and not t2.is_alive()
+        assert not errors, f"Thread errors: {errors}"
+        assert len(confirm_result) == 1
+        assert confirm_result[0][0] == 409, confirm_result
+        assert "expired" in confirm_result[0][1]["error"]["message"].lower()
+
         db_session.expire_all()
         reservation = db_session.get(Reservation, hold["id"])
-        assert reservation.status in (
-            ReservationStatus.CONFIRMED,
-            ReservationStatus.EXPIRED,
+        assert reservation.status == ReservationStatus.EXPIRED
+        assert db_session.scalar(
+            select(func.count()).select_from(Booking).where(
+                Booking.reservation_id == hold["id"]
+            )
+        ) == 0
+        event = db_session.get(Event, event_id)
+        active_holds = db_session.scalar(
+            select(func.coalesce(func.sum(Reservation.seats), 0)).where(
+                Reservation.event_id == event_id,
+                Reservation.status == ReservationStatus.PENDING,
+                Reservation.expires_at > func.clock_timestamp(),
+            )
         )
-        # Inventory must be consistent regardless of outcome.
-        avail = _get_availability(client, _auth(token), event_id)
-        total = avail["reserved_seats"] + avail["booked_seats"] + avail["available_seats"]
-        assert total == 5
+        confirmed_seats = db_session.scalar(
+            select(func.coalesce(func.sum(Booking.seats), 0)).where(
+                Booking.event_id == event_id,
+                Booking.status == BookingStatus.CONFIRMED,
+            )
+        )
+        assert int(active_holds or 0) == 0
+        assert int(confirmed_seats or 0) == 0
+        assert event.capacity - int(active_holds or 0) - int(confirmed_seats or 0) == 5
 
 
 # ===========================================================================

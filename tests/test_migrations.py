@@ -13,13 +13,15 @@ from pathlib import Path
 
 import psycopg2
 import pytest
+from sqlalchemy.engine import make_url
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRATCH_DB_NAME = "event_booking_migration_test"
-SCRATCH_URL = f"postgresql+psycopg2://postgres:postgres@localhost:5432/{SCRATCH_DB_NAME}"
-ADMIN_DB_URL = os.environ.get(
-    "TEST_ADMIN_DB_URL", "postgresql://postgres:postgres@localhost:5432/postgres"
-)
+ADMIN_DB_URL = os.environ["TEST_ADMIN_DB_URL"]
+ADMIN_URL = make_url(ADMIN_DB_URL)
+SCRATCH_URL = ADMIN_URL.set(
+    drivername="postgresql+psycopg2", database=SCRATCH_DB_NAME
+).render_as_string(hide_password=False)
 
 EXPECTED_TABLES = {
     "users",
@@ -33,6 +35,13 @@ EXPECTED_TABLES = {
 
 def _admin_connect():
     return psycopg2.connect(ADMIN_DB_URL)
+
+
+def _database_connect(db_name):
+    database_url = ADMIN_URL.set(
+        drivername="postgresql", database=db_name
+    ).render_as_string(hide_password=False)
+    return psycopg2.connect(database_url)
 
 
 def _create_scratch_db():
@@ -71,9 +80,7 @@ def _run_alembic(*args):
 
 
 def _tables_in(db_name):
-    conn = psycopg2.connect(
-        f"postgresql://postgres:postgres@localhost:5432/{db_name}"
-    )
+    conn = _database_connect(db_name)
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -86,9 +93,7 @@ def _tables_in(db_name):
 
 
 def _fetch(db_name, query):
-    conn = psycopg2.connect(
-        f"postgresql://postgres:postgres@localhost:5432/{db_name}"
-    )
+    conn = _database_connect(db_name)
     try:
         with conn.cursor() as cur:
             cur.execute(query)
@@ -146,7 +151,7 @@ class TestMigrations:
 
         # Version table points at the head revision.
         versions = _fetch(scratch_db, "SELECT version_num FROM alembic_version")
-        assert versions == [("0005",)]
+        assert versions == [("0006",)]
 
         # 0003: idempotency_records has a unique constraint (not just an index).
         idem_constraints = _fetch(
@@ -155,9 +160,9 @@ class TestMigrations:
             "WHERE conrelid = 'idempotency_records'::regclass AND contype = 'u'",
         )
         idem_names = {row[0] for row in idem_constraints}
-        # 0005: constraint scoped to (key, user, request_path)
-        assert "uq_idempotency_key_user_path" in idem_names
-        assert "uq_idempotency_key_user" not in idem_names
+        # 0006: the key is user-global, independent of request_path.
+        assert "uq_idempotency_key_user" in idem_names
+        assert "uq_idempotency_key_user_path" not in idem_names
 
         # 0003: reservations has the idempotency_key column.
         res_cols = _fetch(
@@ -167,7 +172,7 @@ class TestMigrations:
         )
         assert len(res_cols) == 1
 
-        # 0004+0005: reservation idempotency is scoped to (user_id, event_id, idempotency_key).
+        # 0004: this secondary reservation constraint remains event-scoped.
         res_constraints = _fetch(
             scratch_db,
             "SELECT conname FROM pg_constraint "
@@ -195,8 +200,8 @@ class TestMigrations:
         _run_alembic("upgrade", "head")
         _run_alembic("downgrade", "-1")
         versions = _fetch(scratch_db, "SELECT version_num FROM alembic_version")
-        assert versions == [("0004",)]
+        assert versions == [("0005",)]
 
         _run_alembic("upgrade", "head")
         versions = _fetch(scratch_db, "SELECT version_num FROM alembic_version")
-        assert versions == [("0005",)]
+        assert versions == [("0006",)]

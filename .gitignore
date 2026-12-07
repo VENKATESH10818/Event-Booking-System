@@ -2,6 +2,8 @@
 .env
 .env.local
 .env.*.local
+.env.*
+!.env.example
 
 # Python
 __pycache__/
@@ -19,6 +21,21 @@ venv/
 .ruff_cache/
 .coverage
 htmlcov/
+*.log
+*.tmp
+*.temp
+*.bak
+*.orig
+*.swp
+*.out
+*.err
+*.sqlite
+*.sqlite3
+*.db
+*.pem
+*.key
+*.p12
+*.pfx
 
 # OS / editor
 .DS_Store
@@ -29,3 +46,5 @@ Thumbs.db
 # Temporary test output files
 test_*.txt
 alembic_*.txt
+app_check.txt
+*_check.txt

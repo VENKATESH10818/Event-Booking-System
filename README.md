@@ -16,12 +16,12 @@ A reliable, limited-capacity event booking backend built with FastAPI, PostgreSQ
 
 ## Implemented Features (Day 2)
 
-- **Seat holds**: Customers create temporary holds with a configurable TTL (`RESERVATION_TTL_SECONDS`, default 10 min)
+- **Seat holds**: Customers create temporary holds with a configurable TTL (`RESERVATION_TTL_SECONDS`, default 5 min)
 - **Concurrency-safe**: PostgreSQL row-level `SELECT … FOR UPDATE OF events` prevents overselling; event lock is acquired **before** inventory checks and idempotency checks
 - **Hold confirmation**: Converts a pending hold to a confirmed booking atomically; uses `clock_timestamp()` for expiry boundary (not transaction snapshot `now()`)
 - **Cancellation**: Hold and booking cancellation, releasing inventory exactly once
-- **Idempotent holds**: Supply `X-Idempotency-Key` header; idempotency check runs under the event lock to close the race window; duplicate requests (same key + same event) return the original hold; same key on a different event creates an independent hold
-- **Expiration worker**: APScheduler job marks expired holds using `clock_timestamp()` every 60 seconds; expired holds excluded from availability immediately at query time
+- **Idempotent holds**: Supply `X-Idempotency-Key`; the key is unique per customer across all events. Matching retries return the original hold; reuse with a different event or payload returns 409
+- **Expiration worker**: APScheduler job marks expired holds using `clock_timestamp()` every 60 seconds; it locks each affected event before transitioning holds, matching confirmation's lock order
 - **Customer-only booking**: All booking endpoints are restricted to `customer` accounts via `require_customer` dependency; organizers cannot create or manage bookings
 - **event_id URL validation**: Reservation endpoints nested under `/events/{id}/` validate the reservation belongs to that event (422 on mismatch)
 - **My bookings / reservations**: Customers retrieve their own holds and bookings; ownership enforced from the JWT identity
@@ -53,12 +53,19 @@ copy .env.example .env            # then edit values
 
 | Variable | Description | Example |
 |---|---|---|
-| `DATABASE_URL` | SQLAlchemy PostgreSQL URL | `postgresql+psycopg2://postgres:postgres@localhost:5432/event_booking` |
+| `DATABASE_URL` | SQLAlchemy PostgreSQL URL; supply credentials through `.env` or the process environment | `postgresql+psycopg2://USER:PASSWORD@localhost:5432/event_booking` |
 | `JWT_SECRET_KEY` | Secret for signing JWTs (generate with `secrets.token_hex(32)`) | random hex |
 | `JWT_ALGORITHM` | JWT algorithm | `HS256` |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | Token lifetime | `60` |
-| `RESERVATION_TTL_SECONDS` | How long a seat hold stays pending | `600` |
+| `RESERVATION_TTL_SECONDS` | How long a seat hold stays pending (must be positive) | `300` |
 | `DEBUG` | Debug flag | `false` |
+
+`DATABASE_URL` and `JWT_SECRET_KEY` are required settings and have no
+hard-coded credential or signing-key defaults. Generate a new signing key
+with `python -c "import secrets; print(secrets.token_hex(32))"` and set it in
+your local `.env` or deployment secret manager. Rotating this key invalidates
+existing access tokens; restart every application instance after updating it.
+Never commit or distribute `.env`.
 
 ## Database Setup
 
@@ -88,7 +95,11 @@ uvicorn app.main:app --reload
 
 ## Running Tests
 
-Tests create and use a **separate test database** (`event_booking_test`, configurable via `DATABASE_URL` in the test environment). The session fixture applies real Alembic migrations before running tests.
+Tests create and use a **separate test database**. Set `DATABASE_URL` to a
+dedicated database whose name ends in `_test`, and set `TEST_ADMIN_DB_URL` to
+the PostgreSQL admin connection URL. The session fixture applies real Alembic
+migrations before running tests and refuses database names without the `_test`
+suffix.
 
 ```bash
 pytest                            # run all tests
@@ -96,9 +107,21 @@ pytest tests/test_bookings.py     # Day 2 booking engine tests only
 pytest tests/test_migrations.py   # migration up/down verification
 ```
 
-Requires PostgreSQL with credentials matching `tests/conftest.py` (default `postgres:postgres@localhost:5432`, override via `DATABASE_URL` and the admin URL in `conftest.py`).
+Requires PostgreSQL credentials supplied via `DATABASE_URL` and
+`TEST_ADMIN_DB_URL`; no database credentials are hard-coded in the test suite.
 
 Concurrency tests use real threads with independent database connections. They do not use mocks, SQLite, or artificial delays.
+
+## Clean Submission Archive
+
+Create a submission ZIP with local environment files, Git metadata, Python
+caches, and test output files excluded:
+
+```bash
+python scripts/package_submission.py
+```
+
+The archive is written to `dist/event-booking-system-submission.zip`.
 
 ## Booking API Overview (Day 2)
 
@@ -113,7 +136,7 @@ Concurrency tests use real threads with independent database connections. They d
 | GET | `/api/v1/bookings/{id}` | Owner Customer JWT | Get a booking |
 | DELETE | `/api/v1/bookings/{id}` | Owner Customer JWT | Cancel a booking |
 
-**Idempotency:** Send `X-Idempotency-Key: <uuid>` on hold creation to make retries safe.
+**Idempotency:** Send `X-Idempotency-Key: <uuid>` on hold creation or confirmation to make retries safe. Matching retries replay the saved response; reusing a user's key for a different operation or payload returns 409.
 
 **Customer-only:** All booking endpoints return 403 for organizer accounts.
 

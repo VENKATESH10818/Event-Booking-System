@@ -11,27 +11,35 @@
 """
 
 import os
+import secrets
 import subprocess
 import sys
 from pathlib import Path
 
-# Must be set BEFORE importing app modules so the engine binds to the test DB.
-os.environ.setdefault(
-    "DATABASE_URL",
-    "postgresql+psycopg2://postgres:postgres@localhost:5432/event_booking_test",
-)
-os.environ.setdefault("JWT_SECRET_KEY", "test-secret-do-not-use-in-production")
-os.environ.setdefault(
-    "TEST_ADMIN_DB_URL",
-    "postgresql://postgres:postgres@localhost:5432/postgres",
-)
+# Require caller-supplied test database credentials before importing app code.
+required_test_settings = ("DATABASE_URL", "TEST_ADMIN_DB_URL")
+missing_test_settings = [
+    name for name in required_test_settings if not os.environ.get(name)
+]
+if missing_test_settings:
+    raise RuntimeError(
+        "Set test database environment variables before running pytest: "
+        + ", ".join(missing_test_settings)
+    )
+
+# Use an ephemeral key for tests unless one was explicitly supplied.
+os.environ.setdefault("JWT_SECRET_KEY", secrets.token_hex(32))
 
 import psycopg2  # noqa: E402
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
-from sqlalchemy import create_engine, update  # noqa: E402
+from sqlalchemy import create_engine, delete, update  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
+from app.models.booking import Booking  # noqa: E402
+from app.models.event import Event  # noqa: E402
+from app.models.idempotency import IdempotencyRecord  # noqa: E402
+from app.models.reservation import Reservation  # noqa: E402
 from app.models.user import User, UserRole  # noqa: E402
 from app.main import app  # noqa: E402
 
@@ -121,6 +129,25 @@ def db_session():
     finally:
         session.rollback()
         session.close()
+
+
+@pytest.fixture(autouse=True)
+def cleanup_test_data(db_session):
+    """Track optional test entities and clean the isolated DB after every test."""
+    tracked = {
+        "event_ids": set(),
+        "user_emails": set(),
+        "idempotency_keys": set(),
+    }
+    yield tracked
+
+    db_session.rollback()
+    db_session.execute(delete(IdempotencyRecord))
+    db_session.execute(delete(Booking))
+    db_session.execute(delete(Reservation))
+    db_session.execute(delete(Event))
+    db_session.execute(delete(User))
+    db_session.commit()
 
 
 @pytest.fixture()

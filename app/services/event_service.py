@@ -102,12 +102,41 @@ def _booked_seats(db: Session, event_id: int) -> int:
 
 
 def availability(db: Session, event: Event) -> dict:
-    reserved = _reserved_seats(db, event.id)
-    booked = _booked_seats(db, event.id)
-    available = max(event.capacity - reserved - booked, 0)
+    # Keep both inventory aggregates under one PostgreSQL statement snapshot.
+    # Under READ COMMITTED, two separate SELECTs could straddle a confirmation
+    # commit and count the same seats as both a hold and a booking.
+    row = db.execute(
+        select(
+            Event.capacity,
+            select(func.coalesce(func.sum(Reservation.seats), 0))
+            .where(
+                Reservation.event_id == Event.id,
+                Reservation.status == ReservationStatus.PENDING,
+                Reservation.expires_at > func.clock_timestamp(),
+            )
+            .correlate(Event)
+            .scalar_subquery()
+            .label("reserved_seats"),
+            select(func.coalesce(func.sum(Booking.seats), 0))
+            .where(
+                Booking.event_id == Event.id,
+                Booking.status == BookingStatus.CONFIRMED,
+            )
+            .correlate(Event)
+            .scalar_subquery()
+            .label("booked_seats"),
+        ).where(Event.id == event.id)
+    ).one_or_none()
+    if row is None:
+        raise NotFoundError("Event not found.")
+
+    capacity = int(row.capacity)
+    reserved = int(row.reserved_seats or 0)
+    booked = int(row.booked_seats or 0)
+    available = max(capacity - reserved - booked, 0)
     return {
         "event_id": event.id,
-        "capacity": event.capacity,
+        "capacity": capacity,
         "reserved_seats": reserved,
         "booked_seats": booked,
         "available_seats": available,

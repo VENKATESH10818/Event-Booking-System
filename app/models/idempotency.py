@@ -8,19 +8,15 @@ class IdempotencyRecord(Base, TimestampMixin):
     """Stores the outcome of a request so retries return the original result.
 
     Uniqueness is enforced at the database level on (idempotency_key, user_id)
-    so concurrent duplicate requests cannot both insert a new record.
+    across all request paths, so a key cannot be reused for a different event.
     request_hash is a SHA-256 of the canonical request payload (hex-encoded);
     it lets us detect same-key-different-payload conflicts.
     """
 
     __tablename__ = "idempotency_records"
     __table_args__ = (
-        # Uniqueness scoped to (key, user, path): the same key may be reused
-        # across different operations (different events, different endpoints)
-        # because request_path already embeds the event_id.
         UniqueConstraint(
-            "idempotency_key", "user_id", "request_path",
-            name="uq_idempotency_key_user_path"
+            "idempotency_key", "user_id", name="uq_idempotency_key_user"
         ),
     )
 
