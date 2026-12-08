@@ -23,7 +23,7 @@ Genuine, dated records of AI interactions used to build this project. No entries
 - Replaced a mis-keyed `AuthorizationError` (403) with `422 validation_error` for capacity-below-bookings, and wrote the test to insert a real reservation+booking pair rather than an invalid booking row.
 - Added an OAuth2 form-encoded login endpoint (`/auth/token`) so Swagger UI's Authorize button works.
 
-**Local commits:** `2aaf420af970312d338c24a2f63f012ecd6eee4f` (foundation) and `e71484badc8be425480ecc567031d440c61bf3ea` (hardening). No Git remote is configured, so web URLs are unavailable.
+**Related commits:** [`2aaf420`](https://github.com/VENKATESH10818/Event-Booking-System/commit/2aaf420af970312d338c24a2f63f012ecd6eee4f) (foundation) and [`e71484b`](https://github.com/VENKATESH10818/Event-Booking-System/commit/e71484badc8be425480ecc567031d440c61bf3ea) (hardening).
 
 **Verification results (end of Day 1):**
 
@@ -66,7 +66,7 @@ Genuine, dated records of AI interactions used to build this project. No entries
 - Dev database: `downgrade 0001` → `upgrade head` cycle preserved all data (2 users, 1 event) and re-created `ck_events_valid_dates`.
 - Live: registering with `"role": "organizer"` in the payload created a **customer**; OpenAPI `tokenUrl` is `/api/v1/auth/token`; Swagger form login works.
 
-**Local commit:** `e71484badc8be425480ecc567031d440c61bf3ea`. No Git remote is configured, so a web URL is unavailable.
+**Related commit:** [`e71484b`](https://github.com/VENKATESH10818/Event-Booking-System/commit/e71484badc8be425480ecc567031d440c61bf3ea).
 
 ---
 
@@ -92,7 +92,7 @@ A critical runtime error was discovered immediately: `FOR UPDATE cannot be appli
 
 **Correction:** This was caught on the first test run (`test_customer_can_create_hold` failed with `psycopg2.errors.FeatureNotSupported`). The test was not modified; the service was fixed.
 
-**Local commits:** `b93415ba5d99984cd098e6d28de823a90f9f83c9` (booking engine) and `775c7ced736ddc9297687c9790ebbbc972396587` (concurrency/idempotency corrections). No Git remote is configured, so web URLs are unavailable.
+**Related commits:** [`b93415b`](https://github.com/VENKATESH10818/Event-Booking-System/commit/b93415ba5d99984cd098e6d28de823a90f9f83c9) (booking engine) and [`775c7ce`](https://github.com/VENKATESH10818/Event-Booking-System/commit/775c7ced736ddc9297687c9790ebbbc972396587) (concurrency/idempotency corrections).
 
 ---
 
@@ -214,7 +214,7 @@ The existing Day 2 test suite had tests that called booking endpoints with organ
 
 No existing test was weakened or removed.
 
-**Local commit:** `775c7ced736ddc9297687c9790ebbbc972396587`. No Git remote is configured, so a web URL is unavailable.
+**Related commit:** [`775c7ce`](https://github.com/VENKATESH10818/Event-Booking-System/commit/775c7ced736ddc9297687c9790ebbbc972396587).
 
 ### Correction during test execution (correction session)
 
@@ -297,4 +297,25 @@ Full suite run after those corrections: **150 passed**.
 
 **Verification:** Full PostgreSQL suite: **157 passed**, one upstream deprecation warning. The generated ZIP contained 58 entries, with no excluded artifacts or configured secret-pattern matches.
 
-**Related local commit:** `751758639a7b3b7fc5b3c34bc6abc23d87b51500`. No Git remote is configured, so a web commit URL cannot be provided until a remote is added and the commit is pushed.
+**Related commits:** [`7517586`](https://github.com/VENKATESH10818/Event-Booking-System/commit/751758639a7b3b7fc5b3c34bc6abc23d87b51500) and [`713418a`](https://github.com/VENKATESH10818/Event-Booking-System/commit/713418a961086290d9715c0ef1328791bd3d1201).
+
+---
+
+## 2026-12-08 — Full-Stack Integration, React Frontend, CI/CD, and Documentation
+
+**Task:** Preserve all Day 1 and Day 2 backend correctness while building the React frontend, integrating full-stack workflows (auth, authorization, idempotency retry preservation, live hold countdowns), configuring linting and GitHub Actions CI, preparing container deployment configuration, and completing repository documentation.
+
+**Actual prompt (summary):** "Act as a senior full-stack engineer, QA engineer, and deployment engineer. Inspect the existing repository and preserve all working backend functionality... Complete the application without weakening any Day 1 or Day 2 requirements... 1. React frontend ... 2. Full-stack integration ... 3. Testing and quality assurance ... 4. Engineering practices ... 5. Continuous Integration — GitHub Actions ... 6. Deployment ... 7. Final documentation ... 8. PROMPTS.md"
+
+**AI output / approach:**
+- Preserved all Day 1/Day 2 locking, `clock_timestamp()`, idempotency, and authorization rules while adding environment-driven `CORSMiddleware`, centralized logging (`app/core/logging.py`), a safe unhandled `500` JSON exception handler (`app/core/exceptions.py`), and `ruff` lint rules (`pyproject.toml`).
+- Built a React 19 + TypeScript + Vite SPA (`frontend/`) with registration/login, role-protected routes, event listing/details, live availability, seat quantity validation, temporary hold countdowns (`HoldCountdown`), persistent `X-Idempotency-Key` reuse across retries (`frontend/src/utils/idempotency.ts`), booking confirmation/cancellation, My Bookings, and organizer event creation/editing.
+- Added `.github/workflows/ci.yml` (PostgreSQL 16 service, `ruff`, `alembic upgrade head`, full `pytest`, frontend `lint`/`typecheck`/`test`/`build`) and container deployment files (`Dockerfile`, `frontend/Dockerfile`, `frontend/nginx.conf`, `docker-compose.yml`).
+- Authored `README.md`, `docs/architecture.md`, `docs/database-design.md`, `docs/api-documentation.md`, and `docs/testing.md`.
+
+**Corrections made during verification:**
+- Added `el.close` fallback in `frontend/src/components/ConfirmDialog.tsx` after Vitest/jsdom surfaced `TypeError: el.close is not a function` during booking cancellation testing.
+- Added `frontend/src/vite-env.d.ts` (`/// <reference types="vite/client" />`) after `tsc -b` reported missing `ImportMeta.env` and CSS module types during production build.
+- Added repository root `sys.path` insertion in `scripts/provision_organizer.py` after live local E2E testing against `uvicorn` + PostgreSQL 16 failed with `ModuleNotFoundError: No module named 'app'` when invoking `python scripts/provision_organizer.py` directly.
+
+**Related commit:** [`b5a728c`](https://github.com/VENKATESH10818/Event-Booking-System/commit/b5a728c842b601eccd8ee05795cd2a68cb7e5fb9) (local commit; push to `origin` pending).
