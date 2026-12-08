@@ -1,3 +1,5 @@
+import logging
+
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -7,6 +9,8 @@ from app.core.security import create_access_token, hash_password, verify_passwor
 from app.core.config import get_settings
 from app.models.user import User, UserRole
 from app.schemas.auth import LoginRequest, UserCreate
+
+logger = logging.getLogger(__name__)
 
 
 def register_user(db: Session, data: UserCreate) -> User:
@@ -30,14 +34,17 @@ def register_user(db: Session, data: UserCreate) -> User:
         db.rollback()
         raise ConflictError("An account with this email already exists.")
     db.refresh(user)
+    logger.info("Registered user id=%s role=%s", user.id, user.role.value)
     return user
 
 
 def authenticate_user(db: Session, data: LoginRequest) -> User:
     user = db.scalar(select(User).where(User.email == data.email.lower()))
     if not user or not verify_password(data.password, user.hashed_password):
+        logger.warning("Failed login attempt")
         raise AuthenticationError("Incorrect email or password.")
     if not user.is_active:
+        logger.warning("Blocked login for deactivated user id=%s", user.id)
         raise AuthenticationError("This account is deactivated.")
     return user
 

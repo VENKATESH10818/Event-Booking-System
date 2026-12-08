@@ -54,9 +54,10 @@ guaranteed.  See docs/concurrency-and-booking.md for details.
 
 import hashlib
 import json
+import logging
 from datetime import timedelta
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -72,6 +73,8 @@ from app.models.event import Event
 from app.models.idempotency import IdempotencyRecord
 from app.models.reservation import Reservation, ReservationStatus
 from app.models.user import User
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -334,6 +337,13 @@ def create_hold(
 
     db.commit()
     db.refresh(reservation)
+    logger.info(
+        "Hold created reservation_id=%s event_id=%s user_id=%s seats=%s",
+        reservation.id,
+        reservation.event_id,
+        user.id,
+        reservation.seats,
+    )
     return reservation
 
 
@@ -487,6 +497,14 @@ def confirm_hold(
 
     db.commit()
     db.refresh(booking)
+    logger.info(
+        "Booking confirmed booking_id=%s reservation_id=%s event_id=%s user_id=%s seats=%s",
+        booking.id,
+        booking.reservation_id,
+        booking.event_id,
+        user.id,
+        booking.seats,
+    )
     return booking
 
 
@@ -542,6 +560,12 @@ def cancel_hold(
     reservation.status = ReservationStatus.CANCELLED
     db.commit()
     db.refresh(reservation)
+    logger.info(
+        "Hold cancelled reservation_id=%s event_id=%s user_id=%s",
+        reservation.id,
+        reservation.event_id,
+        user.id,
+    )
     return reservation
 
 
@@ -587,6 +611,13 @@ def cancel_booking(db: Session, user: User, booking_id: int) -> Booking:
 
     db.commit()
     db.refresh(booking)
+    logger.info(
+        "Booking cancelled booking_id=%s event_id=%s user_id=%s seats=%s",
+        booking.id,
+        booking.event_id,
+        user.id,
+        booking.seats,
+    )
     return booking
 
 

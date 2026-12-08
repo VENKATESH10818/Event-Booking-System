@@ -9,12 +9,16 @@ The account must already exist (created via normal registration).
 """
 
 import sys
-from getpass import getpass
+from pathlib import Path
 
-from sqlalchemy import select, update
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from app.db.session import SessionLocal
-from app.models.user import User, UserRole
+from sqlalchemy import select, update  # noqa: E402
+
+from app.db.session import SessionLocal  # noqa: E402
+from app.models.user import User, UserRole  # noqa: E402
 
 
 def promote(email: str) -> None:
