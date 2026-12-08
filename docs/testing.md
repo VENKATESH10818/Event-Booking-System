@@ -53,6 +53,7 @@ npm run build
 - Login failure handling and registration + auto-login workflow.
 - Protected route redirection (`/my-bookings` -> `/login`) and role-based restriction (`/organizer/events/new` for customer).
 - Organizer event creation and live availability rendering.
+- Live seat availability shown on event listing cards (`EventsPage`) when signed in.
 - Hold creation retry preserving the exact same `X-Idempotency-Key` across network errors, confirmation retry preserving its key across `500` errors, booking confirmation, and booking cancellation via native confirmation dialog.
 - Live hold countdown expiration transitioning UI to expired state and `401` session expiration clearing auth state with user notice.
 
@@ -61,10 +62,10 @@ npm run build
 ## Actual Verified Results (2026-12-08)
 
 - **Backend Ruff Lint (`python -m ruff check app tests scripts`):** `All checks passed!`
-- **Backend PostgreSQL Suite (`python -m pytest -v`):** **160 passed** in 211.02s (1 Starlette `httpx` deprecation warning; 0 failures, 0 skipped).
+- **Backend PostgreSQL Suite (`python -m pytest -v`):** **161 passed** (1 Starlette `httpx` deprecation warning; 0 failures, 0 skipped).
 - **Frontend ESLint (`npm run lint`):** Passed (0 errors).
 - **Frontend Typecheck (`npm run typecheck`):** Passed (0 errors).
-- **Frontend Integration Tests (`npm test`):** **5 passed** (1 test file, 0 failures).
+- **Frontend Integration Tests (`npm test`):** **6 passed** (1 test file, 0 failures).
 - **Frontend Production Build (`npm run build`):** Passed (`dist/index.html`, CSS, and JS bundles emitted).
 - **Local End-to-End Smoke Verification:** Executed against live `uvicorn` (`127.0.0.1:8011`), built `vite preview` (`127.0.0.1:4173`), and PostgreSQL 16 (`event_booking_e2e_test`).
 

@@ -146,8 +146,9 @@ The workflow at [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on `
 
 ## Deployment
 
-Production containerization files are included:
+Production containerization and Render Blueprint files are included:
 
+- [`render.yaml`](render.yaml): One-click Render Blueprint provisioning a managed PostgreSQL database, FastAPI web service (`alembic upgrade head && uvicorn ...`), and static React SPA with rewrite routing (`DATABASE_URL` automatically normalizes `postgres://` and `postgresql://` schemes to `postgresql+psycopg2://`).
 - [`Dockerfile`](Dockerfile): FastAPI backend image that runs `alembic upgrade head` on startup before launching `uvicorn`.
 - [`frontend/Dockerfile`](frontend/Dockerfile) & [`frontend/nginx.conf`](frontend/nginx.conf): Multi-stage Vite build served by Nginx with SPA fallback routing and optional `/api/` reverse proxy.
 - [`docker-compose.yml`](docker-compose.yml): Full-stack deployment with persistent PostgreSQL storage (`postgres_data` volume), backend, and frontend.
@@ -158,7 +159,17 @@ Run the containerized production stack locally (requires Docker Desktop / Engine
 docker compose up --build
 ```
 
-> **Note on External Cloud Deployment:** External cloud hosting credentials/CLIs (Render, Railway, Fly.io, Vercel, GCP, etc.) are not present in this local environment, so no live public cloud URL has been provisioned or verified. See [`docs/testing.md`](docs/testing.md) and deployment files for reproducible deployment instructions.
+Deploy publicly on Render:
+
+1. Push your repository to GitHub (keep it private until submission deadline).
+2. In Render Dashboard, choose **New + -> Blueprint** and select the repository (`render.yaml`).
+3. Update `CORS_ORIGINS` on `event-booking-api` and `VITE_API_BASE_URL` on `event-booking-web` to match your generated `.onrender.com` URLs if custom service names differ.
+4. Register an account in the deployed UI and promote it to organizer from the Render Shell:
+   ```bash
+   python scripts/provision_organizer.py organizer@example.com
+   ```
+
+> **Note on External Cloud Deployment:** External cloud hosting credentials/CLIs (Render, Railway, Fly.io, Vercel, GCP, etc.) are not present in this local environment, so no live public cloud URL has been provisioned or verified from this machine. See [`docs/testing.md`](docs/testing.md) for local verification results.
 
 ## Clean Submission Archive
 

@@ -73,3 +73,19 @@ def test_unhandled_exception_does_not_leak_sensitive_details():
         assert "secret-db-password" not in res.text
     finally:
         app.router.routes = [r for r in app.router.routes if getattr(r, "path", None) != "/__test_boom"]
+
+
+def test_database_url_scheme_normalization():
+    s1 = Settings(
+        _env_file=None,
+        DATABASE_URL="postgres://user:pass@host:5432/event_booking",
+        JWT_SECRET_KEY="test-signing-key",
+    )
+    assert s1.DATABASE_URL == "postgresql+psycopg2://user:pass@host:5432/event_booking"
+
+    s2 = Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql://user:pass@host:5432/event_booking",
+        JWT_SECRET_KEY="test-signing-key",
+    )
+    assert s2.DATABASE_URL == "postgresql+psycopg2://user:pass@host:5432/event_booking"

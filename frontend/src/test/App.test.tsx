@@ -403,12 +403,54 @@ describe('Event Booking Frontend Integration', () => {
       return jsonResponse({}, 404);
     });
 
-    // Click Start New Hold then Refresh triggers 401 -> clears auth and shows notice
+    // Click Refresh triggers 401 -> clears auth and shows notice
     const refreshBtn = screen.getByRole('button', { name: /refresh/i });
     fireEvent.click(refreshBtn);
 
     await waitFor(() => {
       expect(screen.getByText(/your session has expired/i)).toBeInTheDocument();
     });
+  });
+
+  it('displays live seat availability on event listing cards when signed in', async () => {
+    window.localStorage.setItem('ebs_access_token', makeJwt());
+
+    const listedEvent = {
+      id: 15,
+      organizer_id: organizerUser.id,
+      title: 'Distributed Systems Workshop',
+      description: 'Hands-on locking lab',
+      venue: 'Room 101',
+      starts_at: null,
+      ends_at: null,
+      capacity: 20,
+      is_active: true,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/me')) return jsonResponse(customerUser);
+      if (url.endsWith('/api/v1/events?active_only=true')) {
+        return jsonResponse({ items: [listedEvent], total: 1 });
+      }
+      if (url.endsWith('/api/v1/events/15/availability')) {
+        return jsonResponse({
+          event_id: 15,
+          capacity: 20,
+          reserved_seats: 4,
+          booked_seats: 2,
+          available_seats: 14,
+          is_sold_out: false,
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    renderAt('/');
+
+    expect(await screen.findByText('Distributed Systems Workshop')).toBeInTheDocument();
+    expect(await screen.findByText('14 / 20 available')).toBeInTheDocument();
   });
 });

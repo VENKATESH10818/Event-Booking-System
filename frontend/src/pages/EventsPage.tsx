@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { formatApiError } from '../api/client';
-import { listEvents } from '../api/events';
+import { getEventAvailability, listEvents } from '../api/events';
 import { AlertBanner } from '../components/AlertBanner';
 import { StatusBadge } from '../components/StatusBadge';
 import { useAuth } from '../context/AuthContext';
-import type { EventItem } from '../types/api';
+import type { EventAvailability, EventItem } from '../types/api';
 import { formatDateTime } from '../utils/format';
 
 export function EventsPage() {
-  const { user } = useAuth();
+  const { user, token } = useAuth();
   const [events, setEvents] = useState<EventItem[]>([]);
+  const [availabilityMap, setAvailabilityMap] = useState<Record<number, EventAvailability>>({});
   const [includeInactive, setIncludeInactive] = useState(false);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(true);
@@ -22,12 +23,32 @@ export function EventsPage() {
     try {
       const data = await listEvents(!includeInactive);
       setEvents(data.items);
+
+      if (token && data.items.length > 0) {
+        const entries = await Promise.all(
+          data.items.map(async (ev) => {
+            try {
+              const avail = await getEventAvailability(ev.id, token);
+              return [ev.id, avail] as const;
+            } catch {
+              return null;
+            }
+          }),
+        );
+        const nextMap: Record<number, EventAvailability> = {};
+        for (const entry of entries) {
+          if (entry) nextMap[entry[0]] = entry[1];
+        }
+        setAvailabilityMap(nextMap);
+      } else {
+        setAvailabilityMap({});
+      }
     } catch (err) {
       setError(formatApiError(err));
     } finally {
       setLoading(false);
     }
-  }, [includeInactive]);
+  }, [includeInactive, token]);
 
   useEffect(() => {
     void loadEvents();
@@ -62,7 +83,7 @@ export function EventsPage() {
       </div>
 
       <div className="toolbar-card">
-        <search className="search-form">
+        <div role="search" className="search-form">
           <div className="search-field">
             <label htmlFor="event-search" className="visually-hidden">
               Search events by title or venue
@@ -87,7 +108,7 @@ export function EventsPage() {
               <span>Include inactive events</span>
             </label>
           )}
-        </search>
+        </div>
       </div>
 
       {error && (
@@ -124,37 +145,46 @@ export function EventsPage() {
         </div>
       ) : (
         <div className="event-grid">
-          {filteredEvents.map((ev) => (
-            <article key={ev.id} className="card event-card">
-              <div className="event-card-top">
-                <StatusBadge status={ev.is_active ? 'active' : 'inactive'} />
-                <span className="capacity-chip">{ev.capacity} total seats</span>
-              </div>
-
-              <h2 className="event-title">{ev.title}</h2>
-
-              {ev.description && <p className="event-description">{ev.description}</p>}
-
-              <dl className="meta-list">
-                <div>
-                  <dt>Venue</dt>
-                  <dd>{ev.venue || 'Online / TBA'}</dd>
+          {filteredEvents.map((ev) => {
+            const avail = availabilityMap[ev.id];
+            return (
+              <article key={ev.id} className="card event-card">
+                <div className="event-card-top">
+                  <StatusBadge status={ev.is_active ? 'active' : 'inactive'} />
+                  <span className="capacity-chip">
+                    {avail
+                      ? avail.is_sold_out
+                        ? `Sold out (0 / ${avail.capacity} left)`
+                        : `${avail.available_seats} / ${avail.capacity} available`
+                      : `${ev.capacity} total seats`}
+                  </span>
                 </div>
-                <div>
-                  <dt>Starts</dt>
-                  <dd>{formatDateTime(ev.starts_at)}</dd>
-                </div>
-              </dl>
 
-              <div className="event-card-footer">
-                <Link to={`/events/${ev.id}`} className="btn btn-primary btn-block">
-                  {user?.role === 'organizer' && user.id === ev.organizer_id
-                    ? 'View & Manage Event'
-                    : 'View Event & Seats'}
-                </Link>
-              </div>
-            </article>
-          ))}
+                <h2 className="event-title">{ev.title}</h2>
+
+                {ev.description && <p className="event-description">{ev.description}</p>}
+
+                <dl className="meta-list">
+                  <div>
+                    <dt>Venue</dt>
+                    <dd>{ev.venue || 'Online / TBA'}</dd>
+                  </div>
+                  <div>
+                    <dt>Starts</dt>
+                    <dd>{formatDateTime(ev.starts_at)}</dd>
+                  </div>
+                </dl>
+
+                <div className="event-card-footer">
+                  <Link to={`/events/${ev.id}`} className="btn btn-primary btn-block">
+                    {user?.role === 'organizer' && user.id === ev.organizer_id
+                      ? 'View & Manage Event'
+                      : 'View Event & Seats'}
+                  </Link>
+                </div>
+              </article>
+            );
+          })}
         </div>
       )}
     </section>
