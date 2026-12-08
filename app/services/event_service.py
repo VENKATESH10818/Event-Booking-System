@@ -1,3 +1,5 @@
+import logging
+
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -7,6 +9,8 @@ from app.models.event import Event
 from app.models.reservation import Reservation, ReservationStatus
 from app.models.user import User
 from app.schemas.event import EventCreate, EventUpdate
+
+logger = logging.getLogger(__name__)
 
 
 def create_event(db: Session, organizer: User, data: EventCreate) -> Event:
@@ -23,6 +27,7 @@ def create_event(db: Session, organizer: User, data: EventCreate) -> Event:
     db.add(event)
     db.commit()
     db.refresh(event)
+    logger.info("Event created event_id=%s organizer_id=%s capacity=%s", event.id, organizer.id, event.capacity)
     return event
 
 
@@ -65,6 +70,7 @@ def update_event(db: Session, organizer: User, event: Event, data: EventUpdate) 
 
     db.commit()
     db.refresh(locked_event)
+    logger.info("Event updated event_id=%s organizer_id=%s capacity=%s", locked_event.id, organizer.id, locked_event.capacity)
     return locked_event
 
 

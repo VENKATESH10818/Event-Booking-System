@@ -25,7 +25,7 @@ DELETE /bookings/{id}                        — cancel a booking (owner only)
 from fastapi import APIRouter, Depends, Header, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user, require_customer
+from app.api.deps import require_customer
 from app.db.session import get_db
 from app.models.user import User
 from app.schemas.booking import (

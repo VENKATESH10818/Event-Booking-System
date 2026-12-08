@@ -48,3 +48,10 @@ test_*.txt
 alembic_*.txt
 app_check.txt
 *_check.txt
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
